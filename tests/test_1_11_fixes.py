@@ -468,7 +468,7 @@ def test_wait_gives_up_at_the_grace_and_does_not_wait_again(plug):
         ticks["t"] += secs
 
     assert plug._wait_for_first_connect(now=lambda: ticks["t"], pause=pause) is False
-    assert 1002.9 <= ticks["t"] <= 1003.06
+    assert 1005.9 <= ticks["t"] <= 1006.06
     before = ticks["pauses"]
     assert plug._wait_for_first_connect(now=lambda: ticks["t"], pause=pause) is False
     assert ticks["pauses"] == before            # a later caller is refused at once
@@ -489,3 +489,39 @@ def test_a_setting_with_no_broker_is_still_refused(plug):
     plug._first_connect_started = time.time() - 60
     ok, why = plug._validate_and_publish_setpoint(FakeZone(), 20.0, "set")
     assert ok is False and why == "MQTT is not connected"
+
+
+# --- 1.19.3: the wait must already be running when startup() says "ready" ------------------
+
+def test_startup_starts_the_first_connect_clock(plug):
+    """EvoHomeControl sends within 0.1 s of "RAMSES ESP ready", before runConcurrentThread
+    has slept its 2 s and called _mqtt_connect(). 1.19.1 started the clock only in
+    _mqtt_connect(), so those settings were refused at once (seen 24-Nov and 02-Dec)."""
+    import time as _t
+    plug._first_connect_started = None
+    plug.mqtt_connected = False
+    before = _t.time()
+    plug.startup()
+    assert plug._first_connect_started is not None
+    assert plug._first_connect_started >= before
+
+
+def test_a_setting_before_the_connection_starts_waits_for_it(plug):
+    plug.mqtt_connected = False
+    plug._first_connect_started = 1000.0          # as startup() leaves it
+    ticks = {"t": 1000.05, "pauses": 0}
+
+    def pause(secs):
+        ticks["pauses"] += 1
+        ticks["t"] += secs
+        if ticks["t"] >= 1002.6:                   # 2 s sleep, then the connection lands
+            plug.mqtt_connected = True
+
+    assert plug._wait_for_first_connect(now=lambda: ticks["t"], pause=pause) is True
+    assert 1002.6 <= ticks["t"] < 1003.0
+
+
+def test_the_grace_covers_the_start_up_sleep(plug):
+    import sys as _sys
+    mod = _sys.modules[type(plug).__module__]
+    assert mod.MQTT_START_GRACE_SECONDS >= 5.0

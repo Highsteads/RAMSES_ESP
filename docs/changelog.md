@@ -7,6 +7,10 @@ nav_order: 12
 
 The newest version is at the top.
 
+## 1.19.3 — 3 December 2026
+
+A radiator setting sent straight after the plugin starts is now really kept. 1.19.1 was meant to fix this, but its wait only began once the broker connection had started, two seconds after the plugin says it is ready, and EvoHome Heating Controller sends its first settings within a tenth of a second of that. So after each restart those settings were still refused with "MQTT not connected" and arrived only on the heating plugin's next five-minute pass. The wait now starts when the plugin says it is ready and lasts up to six seconds.
+
 ## 1.19.2 — 30 November 2026
 
 Housekeeping only: nothing changes in how the plugin works. The long version history at the top of plugin.py now lives only in the changelog.

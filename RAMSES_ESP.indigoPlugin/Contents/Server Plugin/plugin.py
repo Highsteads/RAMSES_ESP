@@ -6,8 +6,8 @@
 #              the gateway ID and Evohome zone thermostats from the RAMSES-II radio
 #              message stream, and creates/updates Indigo custom devices for each zone.
 # Author:      CliveS & Claude Opus 5, Claude Opus 5.5, Claude Fable 5.2
-# Date:        30-11-2026 13:09
-# Version:     1.19.2
+# Date:        03-12-2026 07:48
+# Version:     1.19.3
 #
 # Release history: docs/changelog.md in the repository.
 
@@ -257,8 +257,11 @@ GATEWAY_DEAF_SECONDS   = 900
 # controller itself is off the air. Either way nothing we send will be confirmed.
 CONTROLLER_SILENT_SECONDS = 900
 # A setting that arrives while the first broker connection is still being made waits this
-# long for it, counted from when that connection was started, instead of being refused (1.19.1).
-MQTT_START_GRACE_SECONDS  = 3.0
+# long for it instead of being refused (1.19.1). From 1.19.3 the clock starts when startup()
+# says "ready", not when the connection starts: runConcurrentThread sleeps 2 s before it
+# connects, and EvoHomeControl sends within a tenth of a second of "ready", so a clock started
+# by the connection never ran for those first settings. 2 s sleep + connect + slack.
+MQTT_START_GRACE_SECONDS  = 6.0
 DEAF_RADIO             = "radio"        # the gateway passes on nothing at all
 DEAF_CONTROLLER        = "controller"   # it passes on other devices, never our controller
 
@@ -566,7 +569,10 @@ class Plugin(indigo.PluginBase):
             f"gateway {self.gateway_id or '(awaiting discovery)'}, "
             f"controller {self.controller_id or '(awaiting first message)'}"
         )
-        # Note: MQTT connection is started in runConcurrentThread after a short delay
+        # Note: MQTT connection is started in runConcurrentThread after a short delay.
+        # Start the first-connection wait now (1.19.3), so a setting that arrives in that
+        # delay waits for the broker instead of being refused and lost.
+        self._first_connect_started = time.time()
 
         # One-time flag: True once RQ 0004 has been sent to populate zoneName states.
         # Set False here so zone names are re-requested on every plugin restart.
@@ -1492,7 +1498,9 @@ class Plugin(indigo.PluginBase):
         settings within a tenth of a second of this plugin saying it is ready, and until
         1.19.1 those were refused and lost because paho had not yet reported the
         connection. The wait is measured from the start of the connection, not from each
-        call, so a broker that is down costs every caller together at most the grace."""
+        call, so a broker that is down costs every caller together at most the grace.
+        From 1.19.3 startup() starts that clock when it logs "ready", so the wait also
+        covers the 2 s before runConcurrentThread opens the connection."""
         if self.mqtt_connected:
             return True
         started = getattr(self, "_first_connect_started", None)

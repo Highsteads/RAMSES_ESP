@@ -2,7 +2,7 @@
 
 **See and control your Honeywell Evohome heating from Indigo, locally over radio, with no Honeywell account or cloud.**
 
-**Version:** 1.19.2 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later, a RAMSES-ESP gateway and an MQTT broker
+**Version:** 1.19.3 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later, a RAMSES-ESP gateway and an MQTT broker
 
 **[Read the full guide](https://highsteads.github.io/RAMSES_ESP/)** — setting up, what everything means, and what to do when something goes wrong.
 
@@ -43,6 +43,8 @@ This plugin lets [Indigo](https://www.indigodomo.com) work with a **Honeywell Ev
 The [full guide](https://highsteads.github.io/RAMSES_ESP/) goes through each step, explains every setting, and covers what to do if something does not work.
 
 ## What's new
+
+**v1.19.3** — A radiator setting sent straight after the plugin starts is now really kept. 1.19.1 was meant to fix this, but its wait only began once the broker connection had started, two seconds after the plugin says it is ready, and EvoHome Heating Controller sends its first settings within a tenth of a second of that. So after each restart those settings were still refused with "MQTT not connected" and arrived only on the heating plugin's next five-minute pass. The wait now starts when the plugin says it is ready and lasts up to six seconds.
 
 **v1.19.2** — Housekeeping only: nothing changes in how the plugin works. The long version history at the top of plugin.py now lives only in the changelog.
 
