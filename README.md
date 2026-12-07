@@ -2,7 +2,7 @@
 
 **See and control your Honeywell Evohome heating from Indigo, locally over radio, with no Honeywell account or cloud.**
 
-**Version:** 1.19.6 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later, a RAMSES-ESP gateway and an MQTT broker
+**Version:** 1.19.7 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later, a RAMSES-ESP gateway and an MQTT broker
 
 **[Read the full guide](https://highsteads.github.io/RAMSES_ESP/)** — setting up, what everything means, and what to do when something goes wrong.
 
@@ -43,6 +43,8 @@ This plugin lets [Indigo](https://www.indigodomo.com) work with a **Honeywell Ev
 The [full guide](https://highsteads.github.io/RAMSES_ESP/) goes through each step, explains every setting, and covers what to do if something does not work.
 
 ## What's new
+
+**v1.19.7** — The fourth batch of fixes from a deep review of the heating plugins, all small. A zone with an address that is not an Evohome zone number now warns once instead of on every call, the timetable check after a restart no longer asks every zone device every 5 seconds, and a damaged room-temperature alert record is set aside so its warning shows once.
 
 **v1.19.6** — The third batch of fixes from a deep review of the heating plugins. A newer setting is no longer dropped when the report of an earlier one arrives late, the boiler relay's state and demand now read unknown once they are an hour old instead of showing an old figure, a neighbour's relay no longer becomes a device, Saving Configure keeps the watchdog's count and your deleted relays, and the room temperature alert now survives a restart.
 

@@ -260,3 +260,18 @@ def test_the_main_loop_runs_the_check(feed, rp, monkeypatch):
     _controller_heard(plug, clock)
     plug._main_loop_pass()
     assert [s["title"] for s in sent] == [rp.TITLE_TEMPS_LOST]
+
+
+def test_a_damaged_record_is_warned_of_once_and_set_aside(feed, rp, monkeypatch):
+    plug, clock, _sent = feed
+    path = plug._temp_feed_path()
+    import os
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("{not json")
+    again, _sent2 = _restarted(rp, clock, monkeypatch)
+    assert any("could not be read" in c.args[0] for c in again.logger.warning.call_args_list)
+    assert not os.path.exists(path) and os.path.exists(path + ".bad")
+    third, _sent3 = _restarted(rp, clock, monkeypatch)
+    assert not [c for c in third.logger.warning.call_args_list
+                if "room-temperature" in c.args[0]], "the next start was not quiet"

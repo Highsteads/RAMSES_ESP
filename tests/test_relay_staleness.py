@@ -218,3 +218,32 @@ def test_the_hour_the_clocks_go_forward_is_named_by_its_real_end(plug, london):
         "Boiler Relay: the boiler was called for heat for the whole hour between midnight "
         "and 2am, carrying on from the hour before.",
     ]
+
+
+# ==========================================================================
+# The state stored before a restart stands for the first hour only
+# ==========================================================================
+
+def test_the_stored_relay_state_is_used_for_the_first_hour_after_a_start_only(fake, clock, rp):
+    plug, devices, _created = fake
+    dev = FakeRelay(7, "Boiler Relay", "13:123456",
+                    states={"relayStatus": "on", "relayLastChanged": "2026-11-20 01:10:00",
+                            "relaySummary": "Calling the boiler for heat since 1:10am"})
+    devices.by_id[7] = dev
+    plug.deviceStartComm(dev)
+    plug._relay_listening_since = clock[0]
+    window = rp.RELAY_SILENT_MINUTES * 60
+    clock[0] += window - 5
+    plug._publish_relay_states()
+    assert dev.states["relayStatus"] == "on", "the stored state was dropped too soon"
+    clock[0] += 10
+    plug._publish_relay_states()
+    assert dev.states["relayStatus"] == "unknown"
+    assert not [k for batch in dev.writes[-1:] for k in batch if k["key"] == "onOffState"
+                and k["value"] is True]
+    lines = len(_boiler_lines(plug))
+    for _ in range(3 * 3600 // 30):
+        clock[0] += 30
+        plug._publish_relay_states()
+    assert dev.states["relayStatus"] == "unknown"
+    assert len(_boiler_lines(plug)) == lines, "burner time was reported from a state nobody heard"

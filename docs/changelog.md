@@ -7,6 +7,15 @@ nav_order: 12
 
 The newest version is at the top.
 
+## 1.19.7 — 7 December 2026
+
+The fourth batch of fixes from the deep review of the heating plugins: three small items from the audit of the third batch, and two new tests.
+
+- A zone whose address is not an Evohome zone number now gives one warning, then stays quiet until that zone is accepted, instead of warning on every call.
+- The check of the oldest timetable read after a restart now asks the zone devices once, not every 5 seconds, while a zone has never been read.
+- A damaged record of an open room-temperature alert is now set aside as `temp_feed.json.bad`, so its warning appears at one start only.
+- Two new tests: one proves the Configure dialog's internal values are put back into the saved settings, and one proves the boiler relay's stored state is used only for the first hour after a start.
+
 ## 1.19.6 — 7 December 2026
 
 The third batch of fixes from the deep review of the heating plugins: the boiler relay, the timetable and zone name reads, the Configure dialog, the alerts and the notes, and the items from the audits of the first two batches.

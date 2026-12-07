@@ -199,3 +199,28 @@ def test_a_request_that_finds_the_gateway_gone_before_it_starts_says_so_once(rea
     plug._maybe_start_timetable_read(datetime(2026, 10, 5, 10, 5))
     assert done.wait(2) and len(started) == 1
     assert "being read now" in _texts(plug.logger.info)[-1]
+
+
+def test_a_blank_oldest_date_is_looked_up_once_not_every_pass(plug, rp, monkeypatch):
+    _zones(plug, rp, monkeypatch, ["2026-10-05 03:16"] * 11 + [None])
+    reads = []
+
+    class Counting(dict):
+        def __getitem__(self, key):
+            reads.append(key)
+            return dict.__getitem__(self, key)
+
+    monkeypatch.setattr(rp.indigo, "devices", Counting(rp.indigo.devices), raising=False)
+    plug.gateway_id, plug.controller_id = "18:000001", "01:145038"
+    plug.mqtt_connected, plug.gateway_subscribed, plug.gateway_online = True, True, True
+    monkeypatch.setattr(plug, "_read_timetables_worker", lambda zones: None)
+    now = datetime(2026, 10, 5, 10, 0)
+    for _ in range(5):
+        plug._maybe_start_timetable_read(now)
+    assert len(reads) == 12, f"the devices were read {len(reads)} times over five passes"
+    # A read result changes what is known, so the next pass looks again.
+    plug._timetable_results = ({}, [11])
+    plug._apply_timetable_results(now)
+    before = len(reads)
+    plug._maybe_start_timetable_read(now)
+    assert len(reads) == before + 12

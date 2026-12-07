@@ -275,3 +275,22 @@ def test_a_setting_sent_while_connecting_is_refused_only_after_the_wait(starting
     assert plug._validate_and_publish_setpoint(dev, 20.0, "set") == (False, "MQTT is not connected")
     assert pauses, "it did not wait at all"
     assert clock[0] >= started + rp.MQTT_START_GRACE_SECONDS
+
+
+def test_one_zone_with_a_bad_address_among_good_ones_is_said_once(zone, monkeypatch):
+    plug, good = zone
+    bad = FakeZone()
+    bad.id, bad.address, bad.name = 1000099, "not a zone", "Odd Radiator"
+    monkeypatch.setattr(plug, "_find_zone_device", lambda z: good)
+    for _ in range(3):
+        assert plug.action_set_temporary_setpoint(
+            _action(bad, setpoint="21", minutes="120"), bad)["accepted"] is False
+        assert plug.action_set_temporary_setpoint(
+            _action(good, setpoint="21", minutes="120"), good)["accepted"] is True
+    said = [w for w in _warnings(plug) if "Odd Radiator" in w]
+    assert len(said) == 1, said
+    bad.address = "3"                                  # fixed, then broken again
+    plug.action_set_temporary_setpoint(_action(bad, setpoint="21", minutes="120"), bad)
+    bad.address = "nope"
+    plug.action_set_temporary_setpoint(_action(bad, setpoint="21", minutes="120"), bad)
+    assert len([w for w in _warnings(plug) if "Odd Radiator" in w]) == 2

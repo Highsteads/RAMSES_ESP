@@ -7,7 +7,7 @@
 #              message stream, and creates/updates Indigo custom devices for each zone.
 # Author:      CliveS & Claude Opus 5, Claude Opus 5.5, Claude Fable 5.2
 # Date:        07-12-2026 UK
-# Version:     1.19.6
+# Version:     1.19.7
 #
 # Release history: docs/changelog.md in the repository.
 
@@ -557,6 +557,7 @@ class Plugin(indigo.PluginBase):
         self._timetable_requested = False       # set and cleared under pending_lock
         self._timetable_wait_said = False       # a request was told it must wait
         self._timetable_last_date = ""          # local date of the last completed read
+        self._timetable_date_checked = False    # the devices were asked for it, and it came back blank
         self._timetable_retry_at  = 0.0         # epoch before which a failed read is not retried
         self._timetable_tries     = ("", 0)     # (local date, failed reads that day)
         self._timetable_results   = None        # (results, failed) for the main loop; pending_lock
@@ -626,6 +627,9 @@ class Plugin(indigo.PluginBase):
         # each once until a call for that zone gets through (audit of B2 N7, finding 107).
         self._action_errors_said = {}
         self._timed_disabled_said = set()
+        # Zones refused for an address that is not a zone number, said once per zone until
+        # that zone is accepted (audit of B3, N1).
+        self._zone_number_said  = set()
         # Faults in a main-loop stage already warned about: {stage: text}.
         self._pass_errors       = {}
 
@@ -1442,12 +1446,19 @@ class Plugin(indigo.PluginBase):
         except (TypeError, ValueError):
             zone_idx = -1
         if not 0 <= zone_idx < MAX_ZONES:
-            self._say_refusal(
-                "zonenumber",
-                f"Cannot {action_str} setpoint for '{dev.name}' - its address "
-                f"'{dev.address}' is not an Evohome zone number (0 to {MAX_ZONES - 1})",
-                say=say_refusal)
+            # Keyed on the device, not the kind: an accepted zone clears the kinds, and one
+            # bad zone among good ones then warned on every call.
+            first = dev.id not in self._zone_number_said
+            if say_refusal:
+                self._zone_number_said.add(dev.id)
+            text = (f"Cannot {action_str} setpoint for '{dev.name}' - its address "
+                    f"'{dev.address}' is not an Evohome zone number (0 to {MAX_ZONES - 1})")
+            if say_refusal and first:
+                self.logger.warning(text)
+            else:
+                self.logger.debug(text)
             return False, "the device has no zone number"
+        self._zone_number_said.discard(dev.id)
         # The same words as the paced queue uses when it is held, so the two cannot drift.
         why = self._gateway_unusable()
         if why:
@@ -1744,8 +1755,11 @@ class Plugin(indigo.PluginBase):
                 self.logger.info(f"The Evohome timetables asked for cannot be read yet, "
                                  f"because {reason}. The plugin reads them as soon as it can.")
             return
-        if not self._timetable_last_date:
-            self._timetable_last_date = self._timetable_last_read_date()
+        if not self._timetable_last_date and not self._timetable_date_checked:
+            # A blank answer (a zone never read) is kept until a read result arrives, so the
+            # devices are asked once, not on every 5 second pass (audit of B3, N2).
+            self._timetable_last_date    = self._timetable_last_read_date()
+            self._timetable_date_checked = not self._timetable_last_date
         with self.pending_lock:
             requested = self._timetable_requested
         if not self._timetable_due(now, self._timetable_last_date, requested,
@@ -1865,6 +1879,7 @@ class Plugin(indigo.PluginBase):
             done, self._timetable_results = self._timetable_results, None
         if done is None:
             return
+        self._timetable_date_checked = False
         results, failed = done
         stamp = now.strftime("%Y-%m-%d %H:%M")
         changed = []
@@ -2635,7 +2650,12 @@ class Plugin(indigo.PluginBase):
             return
         except Exception as exc:
             self.logger.warning(f"The record of an open room-temperature alert could not be "
-                                f"read, so it was ignored: {exc}")
+                                f"read, so it was ignored and set aside: {exc}")
+            path = self._temp_feed_path()
+            try:
+                _os.replace(path, path + ".bad")
+            except OSError:
+                pass
             return
         self._temp_feed_alerted     = alerted
         self._temp_feed_quiet_since = since

@@ -91,3 +91,17 @@ def test_a_cancelled_dialog_changes_nothing(opened):
     plug.wd_cycles_today = 1
     plug.closedPrefsConfigUi(snapshot, True)
     assert plug.wd_cycles_today == 1
+
+
+def test_the_put_back_values_are_assigned_to_the_plugin_prefs(opened, monkeypatch):
+    """Indigo hands out a fresh prefs object each time it is read, so changing the one
+    read in place keeps nothing: the put-back must assign it back."""
+    plug, snapshot = opened
+    plug.wd_cycles_today = 2
+    store = {"prefs": dict(snapshot)}
+    monkeypatch.setattr(type(plug), "pluginPrefs",
+                        property(lambda self: dict(store["prefs"]),
+                                 lambda self, value: store.update(prefs=dict(value))),
+                        raising=False)
+    plug.closedPrefsConfigUi(dict(snapshot), False)
+    assert store["prefs"]["wd_cycles_today"] == "2"
