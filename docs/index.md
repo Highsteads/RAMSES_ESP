@@ -17,6 +17,7 @@ The gateway does not talk to Indigo directly. It posts each message to an **MQTT
 - **Shows each room's temperature and target temperature,** kept up to date from the controller's own regular broadcasts.
 - **Sets a room's target temperature** from Indigo, a control page, a schedule, a trigger or HomeKit, the same as any other Indigo thermostat.
 - **Reports on the radiator valves themselves** — their battery, when each was last heard, and whether any has stopped answering — so a dead valve shows up in Indigo rather than as a cold room.
+- **Shows when a valve senses an open window, and how hard each zone is asking for heat,** so a trigger can act when a window is opened. See [Your zones](devices.md).
 - **Shows when the boiler is being called for heat,** by listening to the Evohome boiler relay, so a trigger or a graph can follow it.
 - **Tells you when the gateway goes offline,** when room temperatures stop arriving, or when the plugin loses its MQTT broker, through the Pushover plugin if you have it.
 - **Can switch the gateway off and on again** through a smart plug when it stays offline, because a gateway that has lost its Wi-Fi does not always find its own way back.

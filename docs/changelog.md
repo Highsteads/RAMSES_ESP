@@ -7,6 +7,17 @@ nav_order: 12
 
 The newest version is at the top.
 
+## 1.20.0 — 7 December 2026
+
+Each zone now shows two more things its radiator valves were already telling the Evohome controller. RAMSES ESP heard both before, but used them only to tell that a valve was alive.
+
+- **Window**: **Open** when a valve in the zone senses an open window, **Closed** when its valves say the window is shut, and **Not known** until a valve has reported, or once the last report is three hours old. A valve repeats it about once an hour and whenever it changes. The valve's window function has to be switched on for this to mean anything. The Event Log says when a valve senses an open window and when it stops.
+- **Heat Demand (%)**: how hard the zone is asking for heat, from 0 to 100, taken from the hungriest valve in the zone. It reads unknown until a valve has reported and once no figure has come for an hour.
+- Use Indigo's **Device State Changed** trigger on **Window** to do something when a window is opened or shut.
+- The readings are kept in a file beside the valve record, so a restart puts back what was known rather than turning every zone to Not known.
+- Nothing new is sent to the radio. A report in a form the plugin cannot read is skipped and said once in the Event Log.
+- Built from the documents, not yet proven: a zone's demand from an underfloor heating controller, or, for a zone with no valve reporting, from the controller's own message to the zone's relay, and a window report sent by the controller itself. The Event Log says so the first time one is read.
+
 ## 1.19.13 — 7 December 2026
 
 Heating deep review batch B11: wording, from the audit of 1.19.12.

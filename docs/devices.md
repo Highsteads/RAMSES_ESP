@@ -49,6 +49,15 @@ And these are the plugin's own states, which you can use in triggers and on cont
 | **Online (broker link)** | **false** when the plugin has lost its connection to the MQTT broker, and **true** again as soon as fresh readings arrive. It is about the plugin's own connection only, so it stays **true** when the gateway itself dies while the broker is still running. Use **Gateway Status** for the gateway. |
 | **Gateway Status** | **Online** while the RAMSES-ESP gateway is connected, **Offline** once the broker reports it has dropped off, or when it has passed on no radio messages, or none from your Evohome controller, for 15 minutes, and **Not known** until the gateway has first been heard, or while the plugin itself has lost the broker. Every zone shows the same value, as they all share the one gateway. Use this in a trigger to hear about a dead gateway. |
 
+Two states come from what the zone's radiator valves tell the controller (1.20.0):
+
+| Shown as | What it means |
+|---|---|
+| **Window** | **Open** when a valve in the zone senses an open window, **Closed** when its valves say the window is shut, and **Not known** until one has reported, or once the last report is three hours old. A valve repeats it about once an hour and whenever it changes, and the valve's window function has to be switched on at the controller for it to mean anything. If one of two valves in a zone senses an open window, the zone shows **Open**. The Event Log says when a valve senses an open window and when it no longer does. |
+| **Heat Demand (%)** | How hard the zone is asking for heat, from 0 to 100: the highest figure among the zone's valves, which each report about every twenty minutes. A zone with no valve reporting takes the figure the controller sends to the zone's own relay, if it has one. Shows **unknown** until a figure arrives and once none has come for an hour. This is not the **Heating indicator**, which still compares the temperature with the setpoint. |
+
+Both are read from the radio messages from this house's own HR92 valves. A zone's demand from an underfloor heating controller, or from the controller's message to a zone relay, and a window report sent by the controller itself, are built from the published protocol notes and not yet proven on a real system; the Event Log says so the first time one is read.
+
 A zone also carries seven states about its radiator valves — **Valve Status**, **Valve Battery**, **Valve Battery (%)**, **Valve Last Heard**, **Valves In This Zone**, **Valve Addresses** and **Valve Summary**. The [Valve health](valve-health.md) page explains them.
 
 A brand-new device is given no temperature, setpoint or mode of its own. Each appears when the controller first reports it, the mode reads **unknown** until then, and **Temperature Last Reported** stays blank until the first temperature, so a figure Indigo shows before that can be told apart from a real reading.

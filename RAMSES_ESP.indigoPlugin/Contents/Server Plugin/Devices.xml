@@ -228,6 +228,36 @@ The device address is the zone index (0-11).</Label>
 				<TriggerLabel>Valve summary changed</TriggerLabel>
 				<ControlPageLabel>Valve Summary</ControlPageLabel>
 			</State>
+
+			<!-- === Window and heat demand (1.20.0) ======================
+			     From what the zone's valves tell the controller: 12B0 (the valve's own
+			     window detection, repeated about hourly) and 3150 (how hard it wants heat,
+			     about every twenty minutes). Three-valued for the same reason as trvStatus:
+			     "unknown" until a reading arrives and once the last one is three hours old.
+			     A trigger on "Window opened or closed" can name the case it wants
+			     (windowState.open or windowState.closed). The valve's window function must be
+			     switched on at the controller for 12B0 to mean anything. -->
+			<State id="windowState">
+				<ValueType>
+					<List>
+						<Option value="unknown">Not known</Option>
+						<Option value="closed">Closed</Option>
+						<Option value="open">Open</Option>
+					</List>
+				</ValueType>
+				<TriggerLabel>Window opened or closed</TriggerLabel>
+				<ControlPageLabel>Window</ControlPageLabel>
+			</State>
+
+			<!-- 0-100, the highest demand among the zone's valves; with no valve figure, the
+			     controller's demand to the zone's own relay (0008). -1 (shown as unknown)
+			     until reported and once no figure has come for an hour. Not the same as
+			     hvacHeaterIsOn, which still compares the temperature with the setpoint. -->
+			<State id="heatDemand">
+				<ValueType>Integer</ValueType>
+				<TriggerLabel>Heat demand changed</TriggerLabel>
+				<ControlPageLabel>Heat Demand (%)</ControlPageLabel>
+			</State>
 		</States>
 		<!-- Show current temperature (built-in thermostat state) as primary display value -->
 		<UiDisplayStateId>temperatureInput1</UiDisplayStateId>

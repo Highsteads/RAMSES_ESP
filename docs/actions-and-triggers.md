@@ -49,6 +49,8 @@ The plugin has no triggers of its own. Instead, use Indigo's **Device State Chan
 - **Zone Mode** changes — a zone has gone on to, or come off, an override.
 - **Override Ends** changes — a timed override has been set or renewed, or has run out.
 - **Changed By** becomes **manual** — somebody has changed the zone by hand, at the controller, on a valve or in the app.
+- **Window opened or closed** becomes **Open** — a radiator valve in the zone senses an open window. Becomes **Closed** when it no longer does.
+- **Heat demand changed** — how hard the zone is asking for heat has moved.
 
 On the **Boiler Relay** device, Indigo's own **Sensor turns on** and **Sensor turns off** triggers follow the boiler being called for heat, **Relay Status** becoming **Silent** means the relay has not been heard for an hour, and **Call For Heat** becoming **Not known yet** means it has not reported whether it is closed for an hour.
 

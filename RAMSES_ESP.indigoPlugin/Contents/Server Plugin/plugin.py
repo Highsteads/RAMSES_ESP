@@ -7,7 +7,7 @@
 #              message stream, and creates/updates Indigo custom devices for each zone.
 # Author:      CliveS & Claude Opus 5, Claude Opus 5.5, Claude Fable 5.2
 # Date:        07-12-2026 UK
-# Version:     1.19.13
+# Version:     1.20.0
 #
 # Release history: docs/changelog.md in the repository.
 
@@ -121,6 +121,19 @@ from ramses_alerts import (          # noqa: E402
 )
 # How long the plugin has really been able to hear the radio (heating deep review, 07-12-2026).
 from ramses_listening import ListeningClock   # noqa: E402
+# A zone's window state and heat demand (1.20.0). No indigo import, like the modules above.
+from ramses_zone_heat import (       # noqa: E402
+    DEMAND_UNKNOWN,
+    WINDOW_CLOSED,
+    WINDOW_OPEN,
+    WINDOW_UNKNOWN,
+    ZoneHeatRegistry,
+    OPCODES as ZONE_HEAT_OPCODES,
+    demand_words,
+    proven_here,
+    zone_report,
+    zone_report_problem,
+)
 
 # ==============================================================================
 # CONSTANTS
@@ -257,6 +270,8 @@ TRV_STALE_HOURS_MAX     = 168
 TRV_STATE_FILENAME      = "trv_state.json"
 TRV_SAVE_INTERVAL       = 300          # seconds between writes of the valve record
 TRV_BATTERY_UNKNOWN     = -1           # a percentage nobody has measured
+ZONE_HEAT_FILENAME      = "zone_heat.json"   # window and heat demand readings (1.20.0)
+ZONE_HEAT_ODD_MAX       = 20           # distinct unreadable layouts said at INFO, at most
 
 # --- Power-cycle watchdog: proving a plug command actually landed -------------
 # indigo.device.turnOff()/turnOn() are FIRE AND FORGET. Indigo queues the command to the
@@ -415,6 +430,11 @@ def _liveness(value):
 def _battery_warn(value):
     """Is a valve warning about its battery? unknown / low / ok."""
     return _tri(value, "low", "ok")
+
+
+def _clean_hex(payload_hex):
+    """A payload as compact upper-case text, or "" when it is not text."""
+    return payload_hex.strip().replace(" ", "").upper() if isinstance(payload_hex, str) else ""
 
 
 def _write_json_atomic(path, data):
@@ -678,6 +698,17 @@ class Plugin(indigo.PluginBase):
         self.relay_heard    = {}
         self.boiler_demand  = {"heat": None, "relay": None}   # FC domain, whole percent
         self.boiler_demand_ts = {"heat": None, "relay": None}   # when each was reported
+
+        # A zone's window state (12B0) and heat demand (3150, 0008), 1.20.0. The MQTT thread
+        # records under zone_heat_lock; the main thread writes the zone states.
+        self.zone_heat            = ZoneHeatRegistry()
+        self.zone_heat_lock       = threading.Lock()
+        self._zone_heat_dirty     = False
+        self._zone_heat_saved_at  = 0.0
+        self._zone_heat_published = {}      # zone -> (window, demand) last written
+        self._zone_heat_failed    = {}      # zone -> last write fault said
+        self._zone_heat_odd_said  = set()   # (opcode, sender class, length) said once each
+        self._zone_heat_new_said  = set()   # (opcode, sender class) not proven here, said once
         self.relay_devices  = {}     # {addr: indigo_dev_id}; guarded by relay_lock
         # {relay addr: {controller addrs heard addressing it}}; only a relay our own
         # controller addresses is made a device (07-12-2026, finding 92).
@@ -767,6 +798,8 @@ class Plugin(indigo.PluginBase):
         # plugin was not listening to it.
         self._load_trv_state()
         self._trv_listening_since = time.time()
+        # Window and heat demand readings, with their times, so a restart does not blank them.
+        self._load_zone_heat_state()
         # Our settings sent in the last fifteen minutes before the restart, so the controller's
         # report of one is not taken for a change made by hand (07-12-2026, finding 71).
         self._load_sent_history()
@@ -792,6 +825,7 @@ class Plugin(indigo.PluginBase):
         self._stopping.set()
         self.logger.info("RAMSES ESP Plugin shutting down")
         self._save_trv_state()
+        self._save_zone_heat_state()
         self._save_sent_history()
         self._mqtt_disconnect()
 
@@ -925,6 +959,16 @@ class Plugin(indigo.PluginBase):
             if str(exc) != self._relay_pass_error:
                 self._relay_pass_error = str(exc)
                 self.logger.warning(f"Boiler relay update failed: {exc}")
+
+        # A zone's window state and heat demand. Cheap: unchanged values write nothing.
+        try:
+            self._publish_zone_heat_states()
+            if self._zone_heat_dirty and time.time() - self._zone_heat_saved_at > TRV_SAVE_INTERVAL:
+                self._save_zone_heat_state()
+                self._zone_heat_saved_at = time.time()
+            self._pass_ok("zone heat")
+        except Exception as exc:
+            self._pass_failed("zone heat", "Window and heat demand update failed", exc)
 
         # Apply zone name updates (store state + auto-rename device)
         for zone_idx, name in zone_names.items():
@@ -1251,6 +1295,12 @@ class Plugin(indigo.PluginBase):
             self.logger.warning(f"deviceStartComm: could not set thermostat props for '{dev.name}': {exc}")
 
         self._seed_trv_states(dev)
+        # A device (re)started gets its window and heat demand written on the next pass,
+        # even if the values have not moved (a re-made device starts with blank states).
+        try:
+            self._zone_heat_published.pop(int(dev.address), None)
+        except (TypeError, ValueError):
+            pass
 
     def _seed_trv_states(self, dev):
         """Give the valve states an honest starting value, once, without asserting.
@@ -3099,6 +3149,8 @@ class Plugin(indigo.PluginBase):
             self._note_trv_packet(fields, payload_hex, opcode)
             # Same principle for the boiler relay, and the controller's boiler demand.
             self._note_relay_packet(fields, payload_hex, opcode)
+            # A zone's window state and heat demand (1.20.0): recorded only, never raises.
+            self._note_zone_heat_packet(fields, payload_hex, opcode)
 
             if opcode == OPCODE_ZONE_NAME:
                 self._parse_opcode_0004(fields, payload_hex, ts)
@@ -4976,6 +5028,137 @@ class Plugin(indigo.PluginBase):
             _write_json_atomic(self._trv_state_path(), data)
         except Exception as exc:
             self.logger.debug(f"Could not save valve records: {exc}")
+
+    # --------------------------------------------------------------------------
+    # A zone's window state and heat demand (1.20.0)
+    # --------------------------------------------------------------------------
+
+    def _note_zone_heat_packet(self, fields, payload_hex, opcode):
+        """Record what a 12B0, 3150 or 0008 packet says about a zone.
+
+        MQTT thread: touches only the zone heat registry, under its lock, and makes no
+        Indigo call. Wrapped whole and never raises, so a payload in a form this plugin does
+        not know costs nothing but a log line: the zone decode that follows still runs. A
+        layout that cannot be read is said once at INFO for each kind (so a new valve model
+        is noticed), then at DEBUG, and skipped.
+        """
+        try:
+            if opcode not in ZONE_HEAT_OPCODES:
+                return
+            cid = self.controller_id
+            report = zone_report(fields, payload_hex, opcode, cid, MAX_ZONES)
+            if report is None:
+                problem = zone_report_problem(fields, payload_hex, opcode, cid)
+                if not problem:
+                    return
+                src = fields[3].strip() if len(fields) > 3 else ""
+                text = (f"A {opcode} report from {src} came in a form this plugin cannot read "
+                        f"({problem}), so it was skipped")
+                key = (opcode, src[:3], len(_clean_hex(payload_hex)))
+                if key in self._zone_heat_odd_said or \
+                        len(self._zone_heat_odd_said) >= ZONE_HEAT_ODD_MAX:
+                    self.logger.debug(text)
+                else:
+                    self._zone_heat_odd_said.add(key)
+                    self.logger.info(f"{text}. If it keeps happening, please report it on the "
+                                     f"plugin's GitHub page with this line.")
+                return
+            src = report["src"]
+            if not proven_here(opcode, src):
+                key = (opcode, src[:3])
+                if key not in self._zone_heat_new_said:
+                    self._zone_heat_new_said.add(key)
+                    self.logger.info(
+                        f"Zone {report['zone']} is now reading {opcode} reports from {src}. "
+                        f"This kind of report is built from the published protocol notes and "
+                        f"has not yet been proven on a real system; please report on the "
+                        f"plugin's GitHub page whether its window and heat demand look right.")
+            with self.zone_heat_lock:
+                self.zone_heat.record(report, time.time())
+                self._zone_heat_dirty = True
+            self.logger.debug(f"{opcode}: zone {report['zone']} {report['kind']} "
+                              f"{report['value']} from {src}")
+        except Exception as exc:
+            self.logger.debug(f"Could not note a window or heat demand packet: {exc}")
+
+    def _publish_zone_heat_states(self):
+        """Write each zone's windowState and heatDemand, only where they have changed.
+
+        Readings are restored from a file with their times, so a restart puts back the
+        same values rather than flipping every zone to "not known" (which would fire any
+        trigger on the window). A zone with no fresh reading reads "not known", never a
+        default that looks like a measurement.
+        """
+        now = time.time()
+        with self.zone_heat_lock:
+            views = {z: self.zone_heat.zone_view(z, now) for z in self.zone_heat.zones()}
+        for zone in sorted(dict(self.zone_devices)):
+            view = views.get(zone) or {"window": WINDOW_UNKNOWN, "demand": DEMAND_UNKNOWN}
+            value = (view["window"], int(view["demand"]))
+            if self._zone_heat_published.get(zone) == value:
+                continue
+            dev = self._find_zone_device(zone)
+            if dev is None:
+                continue
+            try:
+                was_window = dev.states.get("windowState")
+                # The first write in a run carries both, even unchanged: a state added to
+                # Devices.xml stays hidden until it is first written, and an unchanged value
+                # fires no trigger. After that, only what moved is written.
+                first = zone not in self._zone_heat_published
+                states = []
+                if first or was_window != value[0]:
+                    states.append({"key": "windowState", "value": value[0]})
+                if first or dev.states.get("heatDemand") != value[1]:
+                    states.append({"key": "heatDemand", "value": value[1],
+                                   "uiValue": demand_words(value[1])})
+                if states:
+                    self._write_states(dev, states)
+                self._zone_heat_published[zone] = value
+                self._zone_heat_failed.pop(zone, None)
+                if value[0] == WINDOW_OPEN and was_window != WINDOW_OPEN:
+                    self.logger.info(f"{dev.name}: the radiator valve senses an open window")
+                elif value[0] == WINDOW_CLOSED and was_window == WINDOW_OPEN:
+                    self.logger.info(f"{dev.name}: the radiator valve no longer senses an "
+                                     f"open window")
+            except Exception as exc:
+                # Once per distinct fault per zone: this runs every 5 seconds.
+                text = f"Could not write the window and heat demand states for Zone {zone}: {exc}"
+                if self._zone_heat_failed.get(zone) == text:
+                    self.logger.debug(text)
+                else:
+                    self._zone_heat_failed[zone] = text
+                    self.logger.warning(text)
+
+    def _zone_heat_state_path(self):
+        """Beside the valve record: <install>/Preferences/Plugins/<bundle id>/."""
+        return _os.path.join(_os.path.dirname(self._trv_state_path()), ZONE_HEAT_FILENAME)
+
+    def _load_zone_heat_state(self):
+        """Read the readings back at startup. Missing is normal; damaged is ignored at DEBUG,
+        because every reading is repeated by the valves within the hour."""
+        try:
+            with open(self._zone_heat_state_path(), "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return
+        try:
+            with self.zone_heat_lock:
+                loaded = self.zone_heat.load_dict(data, max_zones=MAX_ZONES)
+            if loaded:
+                self.logger.debug(f"  Restored {loaded} window and heat demand record(s)")
+        except Exception as exc:
+            self.logger.debug(f"Could not restore window and heat demand records: {exc}")
+
+    def _save_zone_heat_state(self):
+        """Write the readings atomically. Never raises."""
+        try:
+            with self.zone_heat_lock:
+                data = self.zone_heat.to_dict()
+                self._zone_heat_dirty = False
+            _write_json_atomic(self._zone_heat_state_path(), data)
+        except Exception as exc:
+            self.logger.debug(f"Could not save window and heat demand records: {exc}")
 
     # --------------------------------------------------------------------------
     # The record of settings sent, kept across a restart (07-12-2026, findings 71, 78, 117)

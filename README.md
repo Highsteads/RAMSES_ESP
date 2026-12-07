@@ -2,7 +2,7 @@
 
 **See and control your Honeywell Evohome heating from Indigo, locally over radio, with no Honeywell account or cloud.**
 
-**Version:** 1.19.13 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later, a RAMSES-ESP gateway and an MQTT broker
+**Version:** 1.20.0 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later, a RAMSES-ESP gateway and an MQTT broker
 
 **[Read the full guide](https://highsteads.github.io/RAMSES_ESP/)** — setting up, what everything means, and what to do when something goes wrong.
 
@@ -16,6 +16,7 @@ This plugin lets [Indigo](https://www.indigodomo.com) work with a **Honeywell Ev
 - **Shows each room's temperature and target temperature,** kept up to date from the Evohome controller's own regular broadcasts.
 - **Sets a room's target temperature** from Indigo, a control page, a schedule, a trigger or HomeKit, the same as any other Indigo thermostat. The zone keeps that temperature until something changes it.
 - **Reports on the radiator valves themselves** — the lowest battery in each zone, when a valve was last heard, and whether any has stopped answering — so a dead valve shows up in Indigo rather than as a cold room.
+- **Shows when a valve senses an open window, and how hard each zone is asking for heat,** from what the valves already tell the controller, so an Indigo trigger can act on a window opening and you can see which room is keeping the boiler busy.
 - **Shows when the boiler is being called for heat,** from the Evohome boiler relay (BDR91), as an on/off device with the controller's heat demand alongside.
 - **Tells you when the gateway goes offline,** when room temperatures stop arriving, or when the plugin loses its MQTT broker, through the Pushover plugin if you have it.
 - **Can switch the gateway off and on again** through a smart plug when it stays offline, and checks that the plug really switched.
@@ -27,6 +28,20 @@ This plugin lets [Indigo](https://www.indigodomo.com) work with a **Honeywell Ev
 | **Honeywell Evohome** | The controller and its radiator valves. The plugin handles heating zones, not hot water. |
 | **[RAMSES-ESP gateway](https://github.com/IndaloTech/ramses_esp)** | A small USB stick with a radio receiver tuned to the frequency Evohome uses, and a Wi-Fi chip that passes on everything it hears. It plugs into any USB power supply within radio range of your heating. |
 | **An MQTT broker** | A small program, such as Mosquitto, that passes messages between devices on your network. The gateway posts what it hears there, and the plugin collects it. It can run on the Mac that runs Indigo. |
+
+## What has been proven
+
+| Part | Status |
+|---|---|
+| Zone temperatures, setpoints, modes, names and timetables from an Evohome controller | Proven here |
+| Radiator valves (HR92): battery and liveness | Proven here |
+| Radiator valves (HR92): window state and heat demand | Checked against this house's own valve messages; not yet seen in a running plugin, and a valve reporting an open window not yet heard |
+| Boiler relay (BDR91) | Proven here |
+| Heat demand from an underfloor heating controller (HCE80 or HCC80) | Built from the documents, not yet proven |
+| A zone's demand from the controller's own message to the zone's relay (0008), for zones with no valve reporting | Built from the documents, not yet proven |
+| A window report sent by the controller itself | Built from the documents, not yet proven |
+
+If your system has one of the parts not yet proven, the plugin says so in the Event Log the first time it reads one. A note on the [Issues page](https://github.com/Highsteads/RAMSES_ESP/issues) saying whether it looked right would be very welcome.
 
 ## Installing
 
@@ -43,6 +58,8 @@ This plugin lets [Indigo](https://www.indigodomo.com) work with a **Honeywell Ev
 The [full guide](https://highsteads.github.io/RAMSES_ESP/) goes through each step, explains every setting, and covers what to do if something does not work.
 
 ## What's new
+
+**v1.20.0** — Each zone now shows **Window** (Open, Closed or Not known, from the radiator valve's own window detection) and **Heat Demand (%)** (how hard the zone's valves are asking for heat). Use Indigo's Device State Changed trigger on Window to act when a window is opened or shut. Both come from radio messages the plugin already heard and used to throw away; it sends nothing new.
 
 **v1.19.13** — The relay device type is now called RAMSES Relay and the menu item Bring Back Deleted Relays, since a hot-water relay is handled the same way as the boiler's.
 
