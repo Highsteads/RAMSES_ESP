@@ -7,6 +7,13 @@ nav_order: 12
 
 The newest version is at the top.
 
+## 1.19.9 — 7 December 2026
+
+The sixth batch from the deep review of the heating plugins: the wording of one warning and a test, from the audit of the fifth batch.
+
+- A damaged room-temperature alert record is now reported as set aside only once it has really been moved to temp_feed.json.bad. If it cannot be moved, the warning says so.
+- A new test checks that a zone whose address is mended and then broken again is warned about again on Indigo's own thermostat controls.
+
 ## 1.19.8 — 7 December 2026
 
 The fifth batch of fixes from the deep review of the heating plugins: two small items and a test from the audit of the fourth batch.

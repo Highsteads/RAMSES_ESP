@@ -271,6 +271,8 @@ def test_a_damaged_record_is_warned_of_once_and_set_aside(feed, rp, monkeypatch)
         fh.write("{not json")
     again, _sent2 = _restarted(rp, clock, monkeypatch)
     assert any("could not be read" in c.args[0] for c in again.logger.warning.call_args_list)
+    assert any("set aside as temp_feed.json.bad" in c.args[0]
+               for c in again.logger.warning.call_args_list)
     assert not os.path.exists(path) and os.path.exists(path + ".bad")
     third, _sent3 = _restarted(rp, clock, monkeypatch)
     assert not [c for c in third.logger.warning.call_args_list
@@ -299,3 +301,24 @@ def test_a_path_that_fails_while_setting_the_record_aside_does_not_stop_startup(
     said = [c.args[0] for c in again.logger.warning.call_args_list
             if "could not be read" in c.args[0]]
     assert len(said) == 1
+    assert "set aside" not in said[0] and "could not be moved" in said[0]
+
+
+def test_a_rename_that_fails_does_not_claim_the_record_was_set_aside(feed, rp, monkeypatch):
+    plug, clock, _sent = feed
+    path = plug._temp_feed_path()
+    import os
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("{not json")
+
+    def refuse(*_a, **_k):
+        raise OSError("read-only folder")
+
+    monkeypatch.setattr(rp._os, "replace", refuse)
+    again, _sent2 = _restarted(rp, clock, monkeypatch)
+    said = [c.args[0] for c in again.logger.warning.call_args_list
+            if "could not be read" in c.args[0]]
+    assert len(said) == 1
+    assert "set aside" not in said[0] and "could not be moved" in said[0]
+    assert os.path.exists(path), "a failed move left the file where it was"

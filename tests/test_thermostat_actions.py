@@ -320,6 +320,20 @@ def test_indigos_set_heat_setpoint_says_a_bad_zone_once_among_good_ones(zone, rp
     assert plug.pending_setpoints.get(7) is not None, "the good zone was still accepted"
 
 
+def test_indigos_path_says_a_zone_again_when_it_is_mended_and_broken_again(zone, rp):
+    plug, dev = zone
+    bad = _bad_zone_among_good(plug, dev)
+    plug.actionControlThermostat(_thermostat(rp, "SetHeatSetpoint", 21.0), bad)
+    plug.actionControlThermostat(_thermostat(rp, "SetHeatSetpoint", 21.0), bad)
+    assert len(_says_bad_zone(plug)) == 1
+    bad.address = "3"                                  # mended and accepted
+    plug.actionControlThermostat(_thermostat(rp, "SetHeatSetpoint", 21.0), bad)
+    assert plug.pending_setpoints.get(3) is not None
+    bad.address = "not a zone"                         # broken again
+    plug.actionControlThermostat(_thermostat(rp, "SetHeatSetpoint", 21.0), bad)
+    assert len(_says_bad_zone(plug)) == 2
+
+
 def test_the_indigo_path_and_the_timed_action_share_one_warning(zone, rp):
     plug, dev = zone
     bad = _bad_zone_among_good(plug, dev)

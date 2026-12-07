@@ -7,7 +7,7 @@
 #              message stream, and creates/updates Indigo custom devices for each zone.
 # Author:      CliveS & Claude Opus 5, Claude Opus 5.5, Claude Fable 5.2
 # Date:        07-12-2026 UK
-# Version:     1.19.8
+# Version:     1.19.9
 #
 # Release history: docs/changelog.md in the repository.
 
@@ -2661,13 +2661,20 @@ class Plugin(indigo.PluginBase):
         except FileNotFoundError:
             return
         except Exception as exc:
-            self.logger.warning(f"The record of an open room-temperature alert could not be "
-                                f"read, so it was ignored and set aside: {exc}")
+            # One warning per start, said after the move is tried so it claims only what happened.
             try:
                 path = self._temp_feed_path()
                 _os.replace(path, path + ".bad")
+                moved = True
             except Exception:
-                pass
+                moved = False
+            if moved:
+                self.logger.warning(f"The record of an open room-temperature alert could not be "
+                                    f"read, so it was ignored and set aside as "
+                                    f"{TEMP_FEED_FILENAME}.bad: {exc}")
+            else:
+                self.logger.warning(f"The record of an open room-temperature alert could not be "
+                                    f"read, so it was ignored. It could not be moved aside: {exc}")
             return
         self._temp_feed_alerted     = alerted
         self._temp_feed_quiet_since = since
