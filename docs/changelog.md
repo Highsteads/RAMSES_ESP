@@ -22,6 +22,7 @@ The first batch of fixes from a deep review of the heating plugins: the link to 
 - Clearing or changing the gateway ID, or the broker user name or password, takes effect on Save with no restart.
 - Settings refused while the broker is down or the gateway is not yet found are logged once as a warning. A setting lost to a broker outage blames the broker, not Evohome.
 - Forgetting a zone's only valve clears its valve silent error. Readings that arrive just after a broker drop are kept. A missing paho library gives the right advice.
+- After the gateway is restarted because it had stopped passing on radio messages, radiator settings are refused until it passes one on again, usually within a minute or two. Before, they were accepted and could be lost.
 
 ## 1.19.3 — 3 December 2026
 
