@@ -61,11 +61,11 @@ The file was damaged, so the plugin started without it. Nothing needs doing, as 
 
 ## A zone will not go back to its schedule
 
-That is how it is meant to work. A temperature set from Indigo is a permanent override, which stays until something changes it. The plugin has no action to put a zone back on its schedule, so do that on the Evohome controller.
+A temperature set with Indigo's own thermostat actions, such as **Set Heat Setpoint**, is a permanent override, which the zone keeps until something changes it. For a temperature that should lapse by itself, use the plugin's **Set Temperature for a While** action instead: when its time runs out, Evohome puts the zone back on its timetable, as [Actions and triggers](actions-and-triggers.md) explains. The plugin has no action to end an override straight away, so do that on the Evohome controller.
 
 ## A radiator valve ignores the temperature I set
 
-If someone has turned the dial on a radiator valve by hand, the valve goes into its own local override and ignores temperatures sent to it until the dial is set back to its automatic position.
+The plugin sets a zone's temperature on the Evohome controller, not on a valve, and the controller passes it on to the valves in that zone. The zone's **Heat Setpoint** in Indigo shows the temperature the controller reports for the zone, so check that first. If it is right and a valve still heats to something else, check the valve's batteries, and that it is still paired to your controller and to the right zone. How a valve behaves after someone turns its wheel by hand has not been tested with this plugin. If the controller reports the change, the zone's **Changed By** shows *manual*.
 
 ## Turning a zone off in HomeKit does nothing
 
@@ -118,7 +118,7 @@ The gateway has been off the network for five minutes. Check its power and your 
 
 ## I got a "Room temperatures have stopped arriving" alert
 
-The Evohome controller is still being heard, but it has sent no room temperatures for 20 minutes, when it normally sends them about every three minutes. The rooms in Indigo keep their last temperatures until new ones arrive. Settings still reach the controller, so the plugin refuses nothing and the watchdog leaves the gateway alone. If the temperatures do not come back, have a look at the controller. A **Room temperatures are arriving again** alert follows when they do.
+The Evohome controller is still being heard, but it has sent no room temperatures for 20 minutes, when it normally sends them about every three minutes. The 20 minutes count only time the plugin could hear the radio, and one room missing from the controller's broadcast does not count. The rooms in Indigo keep their last temperatures until new ones arrive. Settings still reach the controller, so the plugin refuses nothing and the watchdog leaves the gateway alone. If the temperatures do not come back, have a look at the controller. A **Room temperatures are arriving again** alert follows when they do.
 
 ## I got a "The heating plugin has lost its MQTT broker" alert
 
@@ -138,7 +138,7 @@ The gateway has not yet set its own clock, so the plugin uses the Mac's time for
 
 ## The log says it could not read the Evohome timetable
 
-The controller did not answer every request for the rooms named, usually because the radio was busy or a room was out of range for a moment. The plugin tries again an hour later, up to three times a day, and the line says when: *in 1 hour*, or *tomorrow* after the third try. Before 1.18.0 it started the whole read again straight away, all day. To try at once, use **Read Evohome Timetables Now** in the plugin menu.
+The controller did not answer every request for the rooms named, usually because the radio was busy or a room was out of range for a moment. The plugin tries again an hour later, up to three times a day, and the line says when: *in 1 hour*, or *tomorrow* after the third try. Before 1.18.0 it started the whole read again straight away, all day. A restart in between does not lose the retry: the plugin reads again the same day. To try at once, use **Read Evohome Timetables Now** in the plugin menu.
 
 ## Still stuck?
 

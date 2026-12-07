@@ -11,7 +11,7 @@ Each Evohome heating zone becomes one Indigo thermostat, called a **RAMSES Zone 
 
 A new device is called **RAMSES Zone** followed by its number. When the Evohome controller sends out the zone's name, the plugin stores it in **Zone Name** and, if the device still has its first name, renames it to **RAMSES** followed by the zone's name, such as **RAMSES Living Room**.
 
-The plugin asks the controller for the names each time it starts, and also picks them up whenever the controller announces them. The controller does not always answer that request, so a name can take a while to arrive. Until it does, **Zone Name** is filled in from the device's own name, leaving off a trailing word **Radiator** if there is one.
+The plugin asks the controller for the names each time it starts, one zone at a time, a few seconds apart and behind any temperature settings waiting to go out, and also picks them up whenever the controller announces them. The controller does not always answer that request, so a name can take a while to arrive. Until it does, **Zone Name** is filled in from the device's own name, leaving off a trailing word **Radiator** if there is one.
 
 A zone with no name of its own comes from the controller as padding only, and that is not taken as a name.
 

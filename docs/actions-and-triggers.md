@@ -22,7 +22,9 @@ The plugin's **Set Temperature for a While** action, on a zone, sets it to the t
 
 Instead of a number of minutes you can give an end date and time, as `YYYY-MM-DD HH:MM`, up to a year ahead. If both are filled in, the end date wins. An end in the past or more than a year away is refused with a line in the Event Log, and nothing is sent. From a script the property is `until`, alongside `setpoint`. A length in minutes is counted in real time, so a two-hour setting started on the night the clocks change still lasts two hours. On the night the clocks go back, an end time between 1am and 2am means the next time the clock shows it.
 
-Called from a script with `executeAction`, the action answers `{"accepted": True or False, "reason": "..."}` (1.18.0). *Accepted* means the command is queued to go to the gateway, within a few seconds (1.18.1). *Refused* gives the reason, such as *the gateway is offline*, and nothing was sent. EvoHome Heating Controller uses this to know a refused setting was never sent. An error inside the action is answered as a refusal too, with a reason that begins *RAMSES ESP hit an error*, and the Event Log names the room.
+Called from a script with `executeAction`, the action answers `{"accepted": True or False, "reason": "..."}` (1.18.0). *Accepted* means the command is queued to go to the gateway, within a few seconds (1.18.1). *Refused* gives the reason, such as *the gateway is offline*, and nothing was sent. EvoHome Heating Controller uses this to know a refused setting was never sent. An error inside the action is answered as a refusal too, with the reason *RAMSES ESP hit an error, see its log*, and the Event Log names the room and gives the error, once for each room and error until a setting for that room gets through.
+
+The action checks the device it is given, as Indigo's own thermostat actions are checked. A device that is not one of the plugin's zones, a zone that is disabled in Indigo, and a device whose address is not a zone number are each refused, with the reason *the device is not a RAMSES ESP zone*, *the zone is disabled* or *the device has no zone number*, and nothing is sent.
 
 A new temperature can only be sent once the plugin has found the gateway, is connected to the broker, and has heard at least one reading from the Evohome controller. If any of those is missing, the Event Log says which, and nothing is sent.
 
@@ -30,11 +32,13 @@ Actions for cooling, fans and changing the mode do nothing, because Evohome zone
 
 ## Reading the timetables
 
-The plugin reads every zone's weekly timetable from the Evohome controller at 3:15am each day, over the radio, and puts it on the zone's **Timetable** state. The **Read Evohome Timetables Now** action, or the menu item of the same name, reads them straight away. Reading changes nothing on the controller. If the timetable of a zone has changed since the last read, the Event Log says so; if a zone does not answer, the Event Log says which, and the plugin tries again the next night.
+The plugin reads every zone's weekly timetable from the Evohome controller at 3:15am each day, over the radio, and puts it on the zone's **Timetable** state. The **Read Evohome Timetables Now** action, or the menu item of the same name, reads them straight away. Reading changes nothing on the controller. If the timetable of a zone has changed since the last read, the Event Log says so. If a zone does not answer, the Event Log names it and the plugin tries again an hour later, up to three times a day. If the plugin restarts after a read that missed a zone, it reads again the same day rather than waiting for the next night.
+
+If the plugin cannot reach the gateway when you ask for a read, because the gateway is offline for example, the Event Log says why, and the plugin reads the timetables as soon as it can, with a line in the Event Log when it starts. Asking again while a read is running starts no second read: the results of the one running arrive when it finishes.
 
 ## Asking for fresh temperatures
 
-Indigo's **Send Status Request** on a zone, and the plugin's own **Request Zone Update** action, both ask the Evohome controller to send its zone temperatures now, rather than waiting for its next regular broadcast. **Request Zone Update** is not tied to a zone, so you do not choose a device for it.
+Indigo's **Send Status Request** on a zone, and the plugin's own **Request Zone Update** action, both ask the Evohome controller to send its zone temperatures now, rather than waiting for its next regular broadcast. **Request Zone Update** is not tied to a zone, so you do not choose a device for it. The Event Log says *Zone update requested* once the request has gone out. If it cannot go out, because the gateway is offline for example, the Event Log says why instead.
 
 ## Triggers
 
@@ -46,7 +50,7 @@ The plugin has no triggers of its own. Instead, use Indigo's **Device State Chan
 - **Override Ends** changes — a timed override has been set or renewed, or has run out.
 - **Changed By** becomes **manual** — somebody has changed the zone by hand, at the controller, on a valve or in the app.
 
-On the **Boiler Relay** device, Indigo's own **Sensor turns on** and **Sensor turns off** triggers follow the boiler being called for heat, and **Relay Status** becoming **Silent** means the relay has not been heard for an hour.
+On the **Boiler Relay** device, Indigo's own **Sensor turns on** and **Sensor turns off** triggers follow the boiler being called for heat, **Relay Status** becoming **Silent** means the relay has not been heard for an hour, and **Boiler Call For Heat** becoming **Not known yet** means it has not reported whether it is closed for an hour.
 
 ## From a script
 

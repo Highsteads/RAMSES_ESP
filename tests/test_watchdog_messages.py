@@ -233,6 +233,7 @@ def _drive_temperatures(plug):
     plug.mqtt_connected = plug.gateway_subscribed = True
     plug.gateway_online, plug.gateway_deaf = True, False
     plug._rx_listen_since = now - 3600
+    plug._listening.note(now - 3600, True)       # the feed is timed over time spent listening
     plug._last_ctl_temp_time = now - 25 * 60
     plug._check_temp_feed(now)
     plug._last_ctl_temp_time = now + 60

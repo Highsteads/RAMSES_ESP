@@ -65,6 +65,7 @@ def test_when_it_runs_out_the_zone_reads_as_on_its_schedule(plug):
 class FakeZone:
     def __init__(self):
         self.id, self.name, self.address, self.enabled = 1006487156, "Bedroom 3 Radiator", "7", True
+        self.deviceTypeId = "ramsesZoneThermostat"
         self.states = {"zoneControllerId": OURS}
 
     def updateStatesOnServer(self, states, clearErrorState=True):

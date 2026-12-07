@@ -1,19 +1,22 @@
 <?xml version="1.0"?>
 <Devices>
-	<!-- RAMSES-II Evohome Zone Thermostat — Indigo built-in thermostat type.
+	<!-- RAMSES-II Evohome Zone Thermostat - Indigo built-in thermostat type.
 	     Gives native setpoint up/down controls, standard Set Heat Setpoint actions,
 	     and thermostat recognition by HomeKit Link, HA Agent, etc.
-	     Heat-only: cool setpoint, HVAC mode, and fan mode are disabled.
-	     Capabilities are locked in deviceStartComm() via replacePluginPropsOnServer(). -->
+	     Heat-only: no cool setpoint and no fan mode. The HVAC mode is locked to Heat,
+	     not switched off: the hvacOperationMode state needs SupportsHvacOperationMode,
+	     and hvacHeaterIsOn needs ShowCoolHeatEquipmentStateUI (07-12-2026, finding 141).
+	     deviceStartComm() sets these same values through replacePluginPropsOnServer()
+	     when a device's differ. -->
 	<Device type="thermostat" id="ramsesZoneThermostat">
 		<Name>RAMSES Zone Thermostat</Name>
 		<ConfigUI>
-			<!-- Capability flags: hidden defaults, locked to heat-only in deviceStartComm() -->
+			<!-- Capability flags: hidden, with the values deviceStartComm() locks -->
 			<Field type="checkbox" id="SupportsHeatSetpoint"         defaultValue="true"  hidden="true"/>
 			<Field type="checkbox" id="SupportsCoolSetpoint"         defaultValue="false" hidden="true"/>
-			<Field type="checkbox" id="SupportsHvacOperationMode"    defaultValue="false" hidden="true"/>
+			<Field type="checkbox" id="SupportsHvacOperationMode"    defaultValue="true"  hidden="true"/>
 			<Field type="checkbox" id="SupportsHvacFanMode"          defaultValue="false" hidden="true"/>
-			<Field type="checkbox" id="ShowCoolHeatEquipmentStateUI" defaultValue="false" hidden="true"/>
+			<Field type="checkbox" id="ShowCoolHeatEquipmentStateUI" defaultValue="true"  hidden="true"/>
 			<Field type="separator" id="sep1"/>
 			<Field id="deviceInfo" type="label" fontSize="small" alignWithControl="true">
 				<Label>This device represents a RAMSES-II Evohome heating zone.
@@ -248,9 +251,10 @@ The device address is the zone index (0-11).</Label>
 			</Field>
 		</ConfigUI>
 		<States>
-			<!-- Three-valued, like trvStatus: before the relay has reported, "unknown" is the
-			     honest answer, and a new boolean would claim "off". onOffState is written only
-			     once the relay has said which it is. -->
+			<!-- Three-valued, like trvStatus: before the relay has reported, and once its
+			     last report is over an hour old, "unknown" is the honest answer, and a
+			     boolean would claim "off". onOffState is written only while the relay's
+			     report is fresh, so a stale one adds no burner time (finding 91). -->
 			<State id="relayStatus">
 				<ValueType>
 					<List>
@@ -301,9 +305,11 @@ The device address is the zone index (0-11).</Label>
 				<ControlPageLabel>Relay Address</ControlPageLabel>
 			</State>
 
-			<!-- The controller's demand for the heat source, 0-100. -1 until reported.
-			     Written only when there is exactly one relay on the system, because the
-			     radio traffic does not say which of several relays fires the boiler. -->
+			<!-- The controller's demand for the heat source, 0-100. -1 (shown as unknown)
+			     until reported, when the controller reports it as not known, and once no
+			     figure has come for an hour (finding 94). Written only when there is
+			     exactly one relay on the system, because the radio traffic does not say
+			     which of several relays fires the boiler. -->
 			<State id="heatDemand">
 				<ValueType>Integer</ValueType>
 				<TriggerLabel>Heat demand changed</TriggerLabel>

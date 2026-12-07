@@ -139,6 +139,10 @@ def test_a_setting_the_plugin_sent_does_not_ask(house):
     later(1)
     _hear(plug, "2309", "0708FC")
     plug._main_loop_pass()
+    # An ask would wait for the 5 s gap after our send, so give it the time to go
+    # before saying none went (07-12-2026, audit of batch B2, N2).
+    later(6)
+    plug._main_loop_pass()
     assert _asks(plug) == []
 
 
@@ -300,3 +304,25 @@ def test_the_same_report_minutes_after_the_send_is_a_change_by_hand(house):
     plug._main_loop_pass()
     assert zones[7].states["setpointSource"] == "manual"
     assert not [w for w in _warnings(plug) if "'Room 7'" in w]
+
+
+@pytest.mark.parametrize("timed", [False, True])
+def test_a_late_report_of_an_earlier_setting_is_not_a_limit(house, timed):
+    """Two settings of ours a few seconds apart, and the report of the first heard just
+    after the second went out: that is the first setting landing late, not Evohome holding
+    the room at a limit. The second stays waiting, to be sent again if it was lost, and
+    nothing is said. Timed settings sent in the same minute share an end time, so they
+    are covered too (07-12-2026, audit of batch B2, N1)."""
+    plug, zones, later, wall = house
+    until = _until(wall) if timed else None
+    assert plug._validate_and_publish_setpoint(zones[7], 21.0, "set", until=until) == (True, "")
+    later(5)
+    assert plug._validate_and_publish_setpoint(zones[7], 22.0, "set", until=until) == (True, "")
+    assert len([m for m in _sent(plug) if m.startswith("W")]) == 2, "both went out"
+    later(1)
+    _hear(plug, "2349", _timed("0834", until) if timed else "07083402FFFFFF")   # 21.0
+    plug._main_loop_pass()
+    assert 7 in plug.pending_setpoints, "our 22 was dropped as if Evohome had held the room"
+    assert plug.pending_setpoints[7]["sp"] == pytest.approx(22.0)
+    assert not [w for w in _warnings(plug) if "'Room 7'" in w]
+    assert zones[7].states["setpointSource"] == "indigo"

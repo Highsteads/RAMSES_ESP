@@ -7,7 +7,7 @@
 #              message stream, and creates/updates Indigo custom devices for each zone.
 # Author:      CliveS & Claude Opus 5, Claude Opus 5.5, Claude Fable 5.2
 # Date:        07-12-2026 UK
-# Version:     1.19.5
+# Version:     1.19.6
 #
 # Release history: docs/changelog.md in the repository.
 
@@ -25,8 +25,10 @@ except ImportError:
 import json
 import queue
 import re
+import tempfile
 import threading
 import time
+import traceback
 import uuid
 from datetime import datetime
 
@@ -98,8 +100,10 @@ from ramses_relay import (          # noqa: E402
     OPCODE_HEAT_DEMAND,
     OPCODE_RELAY_DEMAND,
     controller_source,
+    is_boiler_demand_unknown,
     parse_boiler_demand,
     parse_relay_state,
+    relay_controller_pair,
     relay_is_closed,
     relay_source,
 )
@@ -109,8 +113,10 @@ from ramses_alerts import (          # noqa: E402
     KIND_OFFLINE,
     KIND_RESTORED,
     AlertOutbox,
+    clock_words,
     count_words,
     duration_words,
+    explain_failure,
     ordinal_words,
 )
 # How long the plugin has really been able to hear the radio (heating deep review, 07-12-2026).
@@ -226,7 +232,8 @@ EPOCH_SENTINEL_YEAR    = 2020
 
 # Setpoint limits. The Evohome/RAMSES controller enforces a frost floor of ~8 degC, so a
 # command below 8 is silently clamped to ~8 by the controller. We mirror that floor here so
-# the optimistic setpointHeat shown in the UI matches what the zone actually applies.
+# the plugin never sends a temperature the controller would change. setpointHeat itself moves
+# only when the controller reports the zone's setting (since 1.11.0), never on a send.
 SETPOINT_MIN_C         = 8.0
 SETPOINT_MAX_C         = 35.0
 
@@ -267,11 +274,17 @@ RELAY_DEVICE_NAME        = "Boiler Relay"
 # MEASURED 27-09-2026: the BDR91 sent 3EF0 at 11:48:09 and again at 11:58:09 - every ten
 # minutes, one report per heating cycle, whether the boiler is running or not. An hour is
 # six missed reports in a row, which one lost packet or a busy moment cannot reach.
+# The same hour serves twice (07-12-2026, findings 91 and 94): an hour of LISTENING with
+# nothing from the relay makes it silent (its error state), and an hour of CLOCK time with
+# no report of its state, or of the controller's boiler demand, makes that state "unknown",
+# whatever the reason nothing was heard: a relay off the air and a gateway that cannot hear
+# it leave the plugin equally unable to say whether the boiler is being called.
 RELAY_SILENT_MINUTES     = 60
 RELAY_HEARD_WRITE_EVERY  = 600          # seconds; lastHeard alone is written no more often
 RELAY_DEMAND_UNKNOWN     = -1           # a percentage nobody has reported
 RELAY_ERROR_TEXT         = "relay silent"
 RELAY_TS_FORMAT          = "%Y-%m-%d %H:%M:%S"
+RELAY_CREATE_RETRY_SECONDS = 3600       # a relay device that could not be made is tried hourly
 
 # A gateway can stay connected to the broker, and keep saying it is online, while it
 # passes on no radio messages at all. MEASURED 28-09-2026: the controller broadcasts
@@ -293,9 +306,17 @@ DEAF_RADIO             = "radio"        # the gateway passes on nothing at all
 DEAF_CONTROLLER        = "controller"   # it passes on other devices, never our controller
 # The controller's room temperatures (30C9) can stop while it is still heard sending other
 # messages. On 17-10-2026 they stopped for an hour and nothing said so. They arrive about every
-# 3 minutes (measured 28-09-2026), so 20 minutes is six missed in a row. This is not a gateway
-# outage: nothing is refused and nothing is restarted for it, it is only said.
+# 3 minutes all year. Measured 07-12-2026 from this house's SQL Logger history: over 72 hours
+# in December the median gap was 181 s and the longest 361 s (one broadcast missed), never over
+# 600 s; from June to September the median was 179 s and 99.9% of gaps were under 367 s, the
+# longer ones only during outages. So 20 minutes is six missed in a row. Any zone's reading
+# counts: one zone can drop out of the broadcast for hours while its valve is still heard (one
+# zone here does, two or three times a day), and that must not set this off. This is not a
+# gateway outage: nothing is refused and nothing is restarted for it, it is only said.
 TEMP_FEED_SILENT_SECONDS = 1200
+# An alert about the room temperatures still open when the plugin stops, kept so the "arriving
+# again" message can still be sent after a restart (audit of batch B1, N1).
+TEMP_FEED_FILENAME       = "temp_feed.json"
 
 # Pushover is handed each alert on a thread of its own (07-12-2026): the Pushover plugin's
 # send has no time limit, and a slow one stalled the whole main loop. The main loop waits this
@@ -330,11 +351,18 @@ SETPOINT_QUEUE_MAX_SECONDS = 120
 SETPOINT_RESEND_SECONDS = 15
 SETPOINT_MAX_SENDS      = 5
 SETPOINT_GIVE_UP_SECONDS = 300
+# A last resort, not a working limit (07-12-2026, finding 137): the give-up above, or the
+# two-minute limit on a command never sent, always comes first while the main loop runs
+# every few seconds. This is reached only if the loop stalls for about 25 minutes.
 SETPOINT_FORGET_SECONDS = 1800
 SETPOINT_MATCH_C        = 0.26
 # A refusal's reason in the words the Event Log uses. EvoHomeControl reads the reasons
 # themselves, so they are not changed; only "MQTT is not connected" reads badly in a sentence.
 REFUSAL_WORDS = {"MQTT is not connected": "the plugin is not connected to its MQTT broker"}
+# The reason Set Temporary Setpoint gives when something inside it fails. Fixed words, so a
+# caller that warns whenever the reason changes warns once; the error itself, with its
+# traceback, goes in RAMSES ESP's own ERROR line (07-12-2026, audit of batch B2, N7).
+ACTION_ERROR_REASON = "RAMSES ESP hit an error, see its log"
 
 # Who changed a zone (1.15.0). A setpoint or mode change the controller reports is ours
 # when this plugin sent that setpoint within the last SOURCE_WINDOW_SECONDS; a change to
@@ -357,6 +385,9 @@ MODE_ASK_EVERY_SECONDS  = 600
 # end time but another temperature, heard this soon after our send, is the controller holding
 # the room at its own limit rather than someone changing it (07-12-2026, finding 79).
 CLAMP_ECHO_SECONDS      = 10
+# A save of the record of settings sent waits this long for a send in progress, so a save at
+# shutdown can never hang on it (07-12-2026, audit of batch B2, N5).
+SAVE_LOCK_TIMEOUT_SECONDS = 2.0
 
 WD_VERIFY_SECONDS      = 8.0           # how long to wait for the plug to report the new state
 WD_VERIFY_POLL         = 0.5           # seconds between reads while waiting
@@ -382,6 +413,27 @@ def _liveness(value):
 def _battery_warn(value):
     """Is a valve warning about its battery? unknown / low / ok."""
     return _tri(value, "low", "ok")
+
+
+def _write_json_atomic(path, data):
+    """Write data as JSON through a temporary file of its own in the same folder, then
+    swap it in: a reader never sees half a file, and two writers at the same moment can
+    never share a temporary name, as they could when it was named by process id alone
+    (07-12-2026, audit of batch B2, N5). Raises on failure, and the temporary file goes."""
+    fd, tmp = tempfile.mkstemp(dir=_os.path.dirname(path) or ".",
+                               prefix=_os.path.basename(path) + ".", suffix=".tmp")
+    try:
+        with _os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+            fh.flush()
+            _os.fsync(fh.fileno())
+        _os.replace(tmp, path)
+    except BaseException:
+        try:
+            _os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 # ==============================================================================
@@ -456,6 +508,7 @@ class Plugin(indigo.PluginBase):
         self._last_ctl_temp_time   = 0.0
         self._temp_feed_alerted    = None   # main thread only
         self._temp_feed_quiet_since = 0.0   # main thread only
+        self._temp_feed_from_before = False # the alert was raised before the last restart
 
         # Setpoints sent but not yet reported back by the controller.
         # {zone_idx: {"sp": float, "first": ts, "last": ts, "sends": int}}; pending_lock.
@@ -482,6 +535,9 @@ class Plugin(indigo.PluginBase):
         # zone was last asked about: {zone: time.monotonic()} both (finding 19).
         self._mode_asks            = {}
         self._mode_asked_at        = {}
+        # Zones whose name (RQ 0004) is still to be asked for, in order. They wait their turn
+        # in the same paced queue (07-12-2026, finding 97); _setpoint_tx_lock.
+        self._name_asks            = []
         # The limit last said for each zone the controller holds at its own limit: {zone: (side,
         # limit)}, so it is said once (finding 79). And report values already said to be no
         # reading, so each is said once per zone (finding 74).
@@ -498,7 +554,8 @@ class Plugin(indigo.PluginBase):
         # which alone writes device states.
         self._timetable_lock      = threading.Lock()
         self._timetable_replies   = queue.Queue()
-        self._timetable_requested = False
+        self._timetable_requested = False       # set and cleared under pending_lock
+        self._timetable_wait_said = False       # a request was told it must wait
         self._timetable_last_date = ""          # local date of the last completed read
         self._timetable_retry_at  = 0.0         # epoch before which a failed read is not retried
         self._timetable_tries     = ("", 0)     # (local date, failed reads that day)
@@ -516,6 +573,9 @@ class Plugin(indigo.PluginBase):
         # answered (main thread only). See _pushover_try.
         self._pushover_job         = None
         self._pushover_stuck       = []
+        # Hand-overs given up on after PUSHOVER_ABANDON_SECONDS, watched in case they finish
+        # after all (audit of batch B1, N4).
+        self._pushover_abandoned   = []
 
         # Power-cycle watchdog state (prefs loaded in _read_prefs; main thread only).
         # The off/on cycle runs inside a SINGLE main-loop tick (see _power_cycle_plug) with a
@@ -562,6 +622,10 @@ class Plugin(indigo.PluginBase):
         self._link_said         = set()
         # Refusals already said once in this spell ("mqtt", "nogateway").
         self._refusals_said     = set()
+        # Set Temporary Setpoint: the errors said per zone, and the disabled zones said,
+        # each once until a call for that zone gets through (audit of B2 N7, finding 107).
+        self._action_errors_said = {}
+        self._timed_disabled_said = set()
         # Faults in a main-loop stage already warned about: {stage: text}.
         self._pass_errors       = {}
 
@@ -603,9 +667,17 @@ class Plugin(indigo.PluginBase):
         # "when it last switched" (relayLastChanged), because it survives a restart and
         # this dict does not.
         self.relay_lock     = threading.Lock()
-        self.relay_heard    = {}     # {addr: {"heard": ts, "level": pct|None, "level_ts": ts}}
+        # {addr: {"first": ts, "heard": ts, "level": pct|None, "level_ts": ts,
+        #         "switch_ts": ts|None}}; switch_ts is a switch HEARD, both sides of it
+        self.relay_heard    = {}
         self.boiler_demand  = {"heat": None, "relay": None}   # FC domain, whole percent
+        self.boiler_demand_ts = {"heat": None, "relay": None}   # when each was reported
         self.relay_devices  = {}     # {addr: indigo_dev_id}; guarded by relay_lock
+        # {relay addr: {controller addrs heard addressing it}}; only a relay our own
+        # controller addresses is made a device (07-12-2026, finding 92).
+        self.relay_owners   = {}
+        self._relay_not_ours_said = set()   # relays said once to be someone else's
+        self._relay_create_failed = {}      # {addr: {"retry": ts, "said": set of texts}}
         self._relay_written = {}     # {dev_id: last states written}, so unchanged costs nothing
         self._relay_heard_written = {}   # {dev_id: ts of the last lastHeard written}
         self._relay_warned  = set()  # dev ids already warned about as silent
@@ -660,12 +732,10 @@ class Plugin(indigo.PluginBase):
                 except Exception as exc:
                     self.logger.debug(f"    state list refresh failed for '{dev.name}': {exc}")
 
-                # Seed zoneName from device name if still empty.
-                # The Evohome controller (01:) ignores RQ 0004 from an 18: gateway,
-                # so opcode 0004 only arrives when the controller broadcasts it naturally
-                # (on startup / name change). Until then, derive zoneName from the
-                # Indigo device name by stripping a trailing " Radiator" suffix.
-                # A real 0004 message will overwrite this when it eventually arrives.
+                # Seed zoneName from device name if still empty: the device name without a
+                # trailing " Radiator". A zone name (0004) from the controller overwrites it
+                # when one arrives, whether broadcast or asked for (_request_zone_names says
+                # what is and is not known about the controller answering the ask).
                 if not dev.states.get("zoneName", ""):
                     derived = dev.name
                     if derived.endswith(" Radiator"):
@@ -694,6 +764,8 @@ class Plugin(indigo.PluginBase):
         # Our settings sent in the last fifteen minutes before the restart, so the controller's
         # report of one is not taken for a change made by hand (07-12-2026, finding 71).
         self._load_sent_history()
+        # A room-temperature alert still open when the plugin stopped (audit of batch B1, N1).
+        self._load_temp_feed_state()
         self.logger.info(
             f"RAMSES ESP ready: {restored} zone(s), broker {self.broker_host}:{self.broker_port}, "
             f"gateway {self.gateway_id or '(awaiting discovery)'}, "
@@ -704,8 +776,8 @@ class Plugin(indigo.PluginBase):
         # delay waits for the broker instead of being refused and lost.
         self._first_connect_started = time.time()
 
-        # One-time flag: True once RQ 0004 has been sent to populate zoneName states.
-        # Set False here so zone names are re-requested on every plugin restart.
+        # True once the zone-name asks (RQ 0004) are queued. Set False here so the names
+        # are asked for again on every start.
         self._zone_names_requested = False
 
     # --------------------------------------------------------------------------
@@ -743,7 +815,7 @@ class Plugin(indigo.PluginBase):
                 except self.StopThread:
                     raise
                 except Exception as exc:
-                    self.logger.error(f"[MainLoop] Unhandled error this pass — continuing: {exc}")
+                    self.logger.error(f"[MainLoop] Unhandled error this pass, carrying on: {exc}")
                     self.sleep(MAIN_LOOP_SLEEP)
 
         except self.StopThread:
@@ -881,10 +953,10 @@ class Plugin(indigo.PluginBase):
         except Exception as exc:
             self.logger.warning(f"Setpoint retry pass failed: {exc}")
 
-        # --- One-time zone name request ---
-        # Send RQ 0004 for all zones once we have MQTT + a known controller_id.
-        # Ensures zoneName states are populated immediately after startup rather
-        # than waiting for the controller to broadcast 0004 on its own schedule.
+        # --- Zone names, asked for once a start ---
+        # Queue an ask (RQ 0004) for every zone once the broker is connected and the gateway
+        # known. The paced queue sends them one at a time, once the controller is known too,
+        # so zoneName need not wait for the controller to broadcast its names.
         if not self._zone_names_requested and self.mqtt_connected and self.gateway_id:
             if self._request_zone_names():
                 self._zone_names_requested = True
@@ -1016,7 +1088,9 @@ class Plugin(indigo.PluginBase):
                       self.broker_username, self.broker_password)
         old_gw     = self.gateway_id
 
+        kept = self._internal_values()
         self._read_prefs()
+        self._put_back_internal_values(kept)
 
         # A new user name or password counts too (finding 135): before 07-12-2026 only the
         # host and port did, so new credentials waited for a restart.
@@ -1031,6 +1105,46 @@ class Plugin(indigo.PluginBase):
 
         if self.gateway_id != old_gw:
             self._switch_gateway(old_gw, resubscribe=not broker_changed)
+
+    def _internal_values(self):
+        """The values the plugin keeps in its own prefs, as they stand in memory now."""
+        return {
+            "wd_cycle_day":      self.wd_cycle_day,
+            "wd_cycles_today":   self.wd_cycles_today,
+            "wd_last_cycle_ts":  self.wd_last_cycle_ts,
+            "controller_id":     self.controller_id,
+            "ignored_relays":    set(self.ignored_relays),
+            "timestamp_enabled": self.timestamp_enabled,
+        }
+
+    def _put_back_internal_values(self, kept):
+        """After a Configure save, put back what the plugin wrote into its prefs while the
+        dialog was open (07-12-2026, finding 104).
+
+        The dialog hands back the values it opened with, and a save replaced the prefs with
+        them: a watchdog cycle made meanwhile lost its spacing timer and its place in the
+        daily count, so the plug could be cycled again at once, and a relay deleted meanwhile
+        came back. These values have no field in the dialog, so memory holds the true ones."""
+        self.wd_cycle_day      = kept["wd_cycle_day"]
+        self.wd_cycles_today   = kept["wd_cycles_today"]
+        self.wd_last_cycle_ts  = kept["wd_last_cycle_ts"]
+        if kept["controller_id"]:
+            self.controller_id = kept["controller_id"]
+        self.ignored_relays    = kept["ignored_relays"]
+        self.timestamp_enabled = kept["timestamp_enabled"]
+        try:
+            prefs = self.pluginPrefs
+            prefs["wd_cycle_day"]     = self.wd_cycle_day
+            prefs["wd_cycles_today"]  = str(self.wd_cycles_today)
+            prefs["wd_last_cycle_ts"] = str(self.wd_last_cycle_ts)
+            if self.controller_id:
+                prefs["controller_id"] = self.controller_id
+            prefs["ignoredRelays"]    = ",".join(sorted(self.ignored_relays))
+            prefs["timestampEnabled"] = self.timestamp_enabled
+            self.pluginPrefs = prefs
+        except Exception as exc:
+            self.logger.warning(f"Could not keep the plugin's own settings after Configure "
+                                f"was saved: {exc}")
 
     def _switch_gateway(self, old_gw, resubscribe=True):
         """The gateway ID was cleared or changed in Configure (07-12-2026, finding 63).
@@ -1085,10 +1199,10 @@ class Plugin(indigo.PluginBase):
             dev = indigo.devices[dev.id]
         except Exception as exc:
             self.logger.debug(f"stateListOrDisplayStateIdChanged failed for '{dev.name}': {exc}")
-        # Lock thermostat capabilities to heat-only on every start.
-        # replacePluginPropsOnServer() triggers Indigo to rebuild the device's state list
-        # based on the new props, so this must be called even if values haven't changed
-        # to ensure Indigo picks up the correct capabilities after a plugin reload.
+        # Lock thermostat capabilities to heat-only on every start, with the same values as
+        # the hidden defaults in Devices.xml (finding 141). replacePluginPropsOnServer() makes
+        # Indigo rebuild the device's state list from the props, and a props change restarts
+        # the device, so it is called only when a value differs.
         try:
             props = dev.pluginProps
             changed = False
@@ -1308,7 +1422,8 @@ class Plugin(indigo.PluginBase):
     def _validate_and_publish_setpoint(self, dev, setpoint_c, action_str, until=None,
                                        say_refusal=True):
         """
-        Clamp setpoint to valid range and publish a W 2349 permanent override.
+        Clamp setpoint to valid range and publish a W 2349 override: temporary when
+        `until` is given, else permanent.
 
         Returns (True, "") once the command is accepted for paced delivery, or (False, reason)
         when it was refused and never sent (1.18.0), so a caller can tell the two apart.
@@ -1320,6 +1435,19 @@ class Plugin(indigo.PluginBase):
         decides whether to send by it) believed it. The state now changes only when the
         controller reports the new value; _retry_setpoints resends meanwhile.
         """
+        # A device with no zone number is refused, not raised on (finding 107): a script
+        # can hand Set Temporary Setpoint any device.
+        try:
+            zone_idx = int(str(dev.address).strip())
+        except (TypeError, ValueError):
+            zone_idx = -1
+        if not 0 <= zone_idx < MAX_ZONES:
+            self._say_refusal(
+                "zonenumber",
+                f"Cannot {action_str} setpoint for '{dev.name}' - its address "
+                f"'{dev.address}' is not an Evohome zone number (0 to {MAX_ZONES - 1})",
+                say=say_refusal)
+            return False, "the device has no zone number"
         # The same words as the paced queue uses when it is held, so the two cannot drift.
         why = self._gateway_unusable()
         if why:
@@ -1343,6 +1471,10 @@ class Plugin(indigo.PluginBase):
                 f"Cannot {action_str} setpoint for '{dev.name}' - the plugin is not connected "
                 f"to its MQTT broker", say=say_refusal)
             return False, "MQTT is not connected"
+        # No Pushover for a gateway never found (decided 07-12-2026, audit of batch B1, N8):
+        # the ID is kept in the prefs once found, so this happens only on a fresh install or
+        # after the ID is cleared in Configure, with someone at the Mac setting it up. A
+        # gateway lost later has the offline alerts.
         if not self.gateway_id:
             self._say_refusal(
                 "nogateway",
@@ -1351,8 +1483,7 @@ class Plugin(indigo.PluginBase):
             return False, "the gateway has not been found yet"
 
         setpoint_c = round(max(SETPOINT_MIN_C, min(float(setpoint_c), SETPOINT_MAX_C)), 2)
-        zone_idx   = int(dev.address)
-        accepted = self._queue_setpoint(zone_idx, setpoint_c, until)
+        accepted   = self._queue_setpoint(zone_idx, setpoint_c, until)
         if not accepted:
             return False, "the command could not be queued for the gateway"
         self._refusals_said.clear()
@@ -1392,9 +1523,14 @@ class Plugin(indigo.PluginBase):
         Returns {"accepted": bool, "reason": str} (1.18.0). executeAction hands that back
         to a caller that waits, so EvoHomeControl can tell a refused command from a sent
         one; "accepted" means queued for paced delivery, not that the controller took it.
-        An error inside it is answered the same way, as a refusal whose reason begins
-        "RAMSES ESP hit an error: ", with the room named in the Event Log (07-12-2026,
-        finding 69). It never reaches the caller as an exception.
+        An error inside it is answered the same way, as a refusal with the fixed reason
+        ACTION_ERROR_REASON (07-12-2026, finding 69 and audit of batch B2, N7); the room,
+        the error and its traceback go in an ERROR line, once per zone and error until a
+        call for that zone gets through. It never reaches the caller as an exception.
+
+        It checks the device as Indigo's own thermostat actions are checked (finding 107):
+        deviceFilter limits only the dialog, so a script can pass any device. A device that
+        is not one of our zones, a disabled zone and one with no zone number are refused.
         """
         def refused(reason):
             return {"accepted": False, "reason": reason}
@@ -1405,6 +1541,19 @@ class Plugin(indigo.PluginBase):
                 self.logger.error("Set Temporary Setpoint: no zone device given")
                 return refused("no zone device was given")
         try:
+            if dev.deviceTypeId != DEVICE_TYPE_ID:
+                self.logger.error(f"Set Temporary Setpoint: '{dev.name}' is not a RAMSES ESP "
+                                  f"zone, so nothing was sent")
+                return refused("the device is not a RAMSES ESP zone")
+            if not dev.enabled:
+                text = (f"'{dev.name}' is disabled in Indigo, so Set Temporary Setpoint was "
+                        f"ignored for it")
+                if dev.id in self._timed_disabled_said:
+                    self.logger.debug(text)
+                else:
+                    self._timed_disabled_said.add(dev.id)
+                    self.logger.warning(text)
+                return refused("the zone is disabled")
             props = plugin_action.props or {}
             try:
                 setpoint_c = float(str(props.get("setpoint", "")).strip())
@@ -1441,11 +1590,23 @@ class Plugin(indigo.PluginBase):
                 minutes = max(TEMP_OVERRIDE_MIN_MINUTES, min(minutes, TEMP_OVERRIDE_MAX_MINUTES))
                 until = self._end_after_minutes(time.time(), minutes)
             ok, reason = self._validate_and_publish_setpoint(dev, setpoint_c, "set", until=until)
+            if ok:
+                self._timed_disabled_said.discard(dev.id)
+                self._action_errors_said.pop(dev.id, None)
             return {"accepted": bool(ok), "reason": reason}
         except Exception as exc:
-            self.logger.error(f"Set Temporary Setpoint for '{getattr(dev, 'name', 'a zone')}' "
-                              f"hit an error, so nothing was sent: {exc}")
-            return refused(f"RAMSES ESP hit an error: {exc}")
+            name = getattr(dev, "name", "a zone")
+            said = self._action_errors_said.setdefault(getattr(dev, "id", None), set())
+            if str(exc) in said:
+                self.logger.debug(f"Set Temporary Setpoint for '{name}' hit the same error "
+                                  f"again: {exc}")
+            else:
+                if len(said) >= 20:
+                    said.clear()          # an error whose text never repeats: keep it bounded
+                said.add(str(exc))
+                self.logger.error(f"Set Temporary Setpoint for '{name}' hit an error, so "
+                                  f"nothing was sent: {exc}\n{traceback.format_exc().rstrip()}")
+            return refused(ACTION_ERROR_REASON)
 
     @staticmethod
     def _end_after_minutes(now_epoch, minutes):
@@ -1478,10 +1639,49 @@ class Plugin(indigo.PluginBase):
     # --------------------------------------------------------------------------
 
     def action_read_timetables(self, plugin_action=None):
-        """Read every zone's timetable from the controller now, in the background."""
-        self._timetable_requested = True
-        self.logger.info("Reading the Evohome timetables now. Each room's Timetable state "
-                         "updates within about a minute.")
+        """Read every zone's timetable from the controller now, in the background.
+
+        What it says matches what happens (07-12-2026, finding 139). It used to promise a
+        result within about a minute even while no read could start, and a request made
+        during a read started a second full read straight after the first. A request made
+        during a read is now left to that read, and a request that has to wait says why and
+        is read once the gateway can carry it."""
+        reason = self._timetable_blocker()
+        with self.pending_lock:
+            running = self._timetable_lock.locked()
+            if not running:
+                self._timetable_requested = True
+                self._timetable_wait_said = bool(reason)
+        if running:
+            self.logger.info("The Evohome timetables are being read already. Each room's "
+                             "Timetable state updates when that read finishes.")
+        elif reason:
+            self.logger.info(f"The Evohome timetables cannot be read now, because {reason}. "
+                             f"The plugin reads them as soon as it can, and says so here "
+                             f"when it starts.")
+        else:
+            self.logger.info("Reading the Evohome timetables now. Each room's Timetable state "
+                             "updates within about a minute.")
+
+    def _timetable_blocker(self):
+        """Why the timetables cannot be read now, in words, or "" when they can. The same
+        checks as the read itself, so a request is told the truth (finding 139)."""
+        if not self.mqtt_connected:
+            return "the plugin is not connected to its MQTT broker"
+        if not self.gateway_id:
+            return "the gateway has not been found yet"
+        unusable = self._gateway_unusable()
+        if unusable:
+            return unusable
+        with self.pending_lock:
+            online = self.gateway_online
+        if online is not True:
+            return "the gateway has not said it is online yet"
+        if not self.gateway_subscribed:
+            return "the plugin is not listening to the gateway yet"
+        if not self.controller_id:
+            return "the Evohome controller has not been heard yet"
+        return ""
 
     def menuReadTimetables(self, valuesDict=None, typeId=None):
         self.action_read_timetables()
@@ -1498,8 +1698,13 @@ class Plugin(indigo.PluginBase):
             self._timetable_replies.put(parsed)
 
     def _timetable_last_read_date(self):
-        """The newest local date any zone device says it was read, or ""."""
-        newest = ""
+        """The oldest local date a zone device says its timetable was read, "" when any zone
+        has never been read. Used after a restart, when the day's failed tries are lost.
+
+        It used to be the newest date (07-12-2026, finding 96): with eleven rooms read today
+        and one failed, a restart took today as done and the failed room waited until the
+        next morning, though the plugin had said it would try again in an hour."""
+        oldest = None
         with self.zone_lock:
             dev_ids = list(self.zone_devices.values())
         for dev_id in dev_ids:
@@ -1507,8 +1712,9 @@ class Plugin(indigo.PluginBase):
                 stamp = str(indigo.devices[dev_id].states.get("timetableRead", "") or "")
             except Exception:
                 continue
-            newest = max(newest, stamp[:10])
-        return newest
+            day = stamp[:10]
+            oldest = day if oldest is None else min(oldest, day)
+        return oldest or ""
 
     @staticmethod
     def _timetable_due(now, last_date, requested, listening_for, retry_at=0.0, now_epoch=None):
@@ -1528,20 +1734,34 @@ class Plugin(indigo.PluginBase):
     def _maybe_start_timetable_read(self, now):
         if self._timetable_lock.locked():
             return
-        with self.pending_lock:
-            usable = self.gateway_online is True and not self.gateway_deaf
-        if not (usable and self.mqtt_connected and self.gateway_subscribed
-                and self.gateway_id and self.controller_id):
+        reason = self._timetable_blocker()
+        if reason:
+            with self.pending_lock:
+                say = self._timetable_requested and not self._timetable_wait_said
+                if say:
+                    self._timetable_wait_said = True
+            if say:
+                self.logger.info(f"The Evohome timetables asked for cannot be read yet, "
+                                 f"because {reason}. The plugin reads them as soon as it can.")
             return
         if not self._timetable_last_date:
             self._timetable_last_date = self._timetable_last_read_date()
-        if not self._timetable_due(now, self._timetable_last_date, self._timetable_requested,
+        with self.pending_lock:
+            requested = self._timetable_requested
+        if not self._timetable_due(now, self._timetable_last_date, requested,
                                    time.time() - self._rx_listen_since,
                                    retry_at=self._timetable_retry_at, now_epoch=time.time()):
             return
-        if not self._timetable_lock.acquire(blocking=False):
-            return
-        self._timetable_requested = False
+        # Take the lock and clear the request together, so a request made from now on is
+        # seen as made during this read (finding 139).
+        with self.pending_lock:
+            if not self._timetable_lock.acquire(blocking=False):
+                return
+            self._timetable_requested = False
+            waited, self._timetable_wait_said = self._timetable_wait_said, False
+        if waited:
+            self.logger.info("The Evohome timetables asked for earlier are being read now. "
+                             "Each room's Timetable state updates within about a minute.")
         with self.zone_lock:
             zones = sorted(self.zone_devices)
         threading.Thread(target=self._read_timetables_worker, args=(zones,),
@@ -1593,12 +1813,21 @@ class Plugin(indigo.PluginBase):
             if nxt is None:
                 return None
             fragments.append(nxt[1])
-        return timetable.decode(fragments)
+        try:
+            return timetable.decode(fragments)
+        except ValueError as exc:
+            self.logger.debug(f"Timetable for zone {zone} could not be decoded: {exc}")
+            return None
 
     def _read_timetables_worker(self, zones):
         """Background thread: read each zone in turn. Touches no Indigo device; the main
-        loop publishes what it finds."""
-        results, failed = {}, []
+        loop publishes what it finds.
+
+        Any error counts as a failed read and backs off like one (07-12-2026, finding 95).
+        An error other than a decode error used to post no result, so the whole read started
+        again on the next pass, all day. Only a decode error is called one now: an error
+        while sending used to be logged as a decode error too."""
+        results, failed, first_error = {}, [], ""
         try:
             while not self._timetable_replies.empty():
                 self._timetable_replies.get_nowait()
@@ -1607,20 +1836,28 @@ class Plugin(indigo.PluginBase):
                     return
                 try:
                     week = self._read_one_timetable(zone)
-                except ValueError as exc:
-                    self.logger.debug(f"Timetable for zone {zone} could not be decoded: {exc}")
+                except Exception as exc:
+                    first_error = first_error or f"zone {zone}: {exc}"
                     week = None
                 if week is None:
                     failed.append(zone)
                 else:
                     results[zone] = week
                 time.sleep(TIMETABLE_ASK_GAP)
-            with self.pending_lock:
-                self._timetable_results = (results, failed)
         except Exception as exc:
-            self.logger.warning(f"Reading the Evohome timetables failed: {exc}")
+            first_error = first_error or str(exc)
+            failed = [z for z in zones if z not in results]
         finally:
-            self._timetable_lock.release()
+            try:
+                if first_error:
+                    self.logger.warning(f"Reading the Evohome timetables hit an error, so "
+                                        f"what it could not read is tried again later: "
+                                        f"{first_error}")
+                if not self._stopping.is_set():
+                    with self.pending_lock:
+                        self._timetable_results = (results, failed)
+            finally:
+                self._timetable_lock.release()
 
     def _apply_timetable_results(self, now):
         """Main thread: write what the reader found to the zone devices."""
@@ -1676,48 +1913,50 @@ class Plugin(indigo.PluginBase):
         self.logger.debug(f"Read {len(results)} Evohome timetable(s); "
                           f"{len(changed)} changed, {len(failed)} could not be read")
 
-    def action_request_zone_update(self, plugin_action):
-        """Send RQ 30C9 to controller to request immediate zone temperature refresh."""
-        if not self.mqtt_connected:
-            self.logger.warning("Cannot request zone update - MQTT not connected")
-            return
-        if not self.gateway_id:
-            self.logger.warning("Cannot request zone update - gateway not discovered yet")
-            return
+    def action_request_zone_update(self, plugin_action=None):
+        """Ask the controller for its zone temperatures now (RQ 30C9).
 
-        # Find the controller ID from any existing zone device
-        controller_id = ""
-        with self.zone_lock:
-            zone_ids = dict(self.zone_devices)
-        for zone_idx, dev_id in zone_ids.items():
-            try:
-                dev = indigo.devices[dev_id]
-                cid = dev.states.get("zoneControllerId", "")
-                if cid and cid.startswith("01:"):
+        Says "Zone update requested" only once the broker has taken the request
+        (07-12-2026, finding 98). The line used to follow the send whether or not anything
+        went out. The controller asked is the plugin's own, as for every other send; a zone
+        device's record of it is the fallback."""
+        controller_id = str(self.controller_id or "")
+        if not controller_id.startswith("01:"):
+            controller_id = ""
+            with self.zone_lock:
+                dev_ids = list(self.zone_devices.values())
+            for dev_id in dev_ids:
+                try:
+                    cid = str(indigo.devices[dev_id].states.get("zoneControllerId", "") or "")
+                except Exception:
+                    continue
+                if cid.startswith("01:"):
                     controller_id = cid
                     break
-            except Exception:
-                pass
-
-        if not controller_id:
-            self.logger.warning(
-                "Cannot request zone update - no controller ID known yet "
-                "(wait for first 30C9 or 2309 message to arrive)"
-            )
+        if not self.mqtt_connected:
+            why = "the plugin is not connected to its MQTT broker"
+        elif not self.gateway_id:
+            why = "the gateway has not been found yet"
+        elif not controller_id:
+            why = "the Evohome controller has not been heard yet"
+        else:
+            why = self._gateway_unusable()
+        if why:
+            self.logger.warning(f"Could not ask Evohome for fresh zone temperatures, "
+                                f"because {why}.")
             return
-
-        gw_addr  = self.gateway_id.replace("-", ":")
-        msg_str  = f"RQ --- {gw_addr} {controller_id} --:------ 30C9 001 00"
-        payload  = json.dumps({"msg": msg_str})
-        topic    = self._gateway_tx_topic()
-
+        gw_addr = self.gateway_id.replace("-", ":")
+        msg_str = f"RQ --- {gw_addr} {controller_id} --:------ 30C9 001 00"
         try:
-            with self.mqtt_lock:
-                if self.mqtt_client is not None and self.mqtt_connected:
-                    self.mqtt_client.publish(topic, payload, qos=0)
-            self.logger.info(f"Zone update requested via {topic}: {msg_str}")
+            sent = self._publish_raw(msg_str)
         except Exception as exc:
-            self.logger.error(f"Failed to publish zone update request: {exc}")
+            self.logger.warning(f"Could not ask Evohome for fresh zone temperatures: {exc}")
+            return
+        if sent:
+            self.logger.info(f"Zone update requested via {self._gateway_tx_topic()}: {msg_str}")
+        else:
+            self.logger.warning("Could not ask Evohome for fresh zone temperatures, because "
+                                "the MQTT broker did not take the request.")
 
     # --------------------------------------------------------------------------
     # MQTT Client Management
@@ -2289,33 +2528,33 @@ class Plugin(indigo.PluginBase):
         nothing called it an outage and nothing said so. This says it once, in the log and
         by Pushover, and once more when they arrive again. It is not a gateway outage:
         settings still reach the controller, so nothing is refused and the watchdog does
-        not restart the gateway for it. No request is sent to the controller either."""
+        not restart the gateway for it. No request is sent to the controller either.
+
+        The quiet spell runs from the feed's own last reading and counts only time spent
+        listening (audit of batch B1, N2). It used to start again whenever the gateway said
+        "online" or the plugin resubscribed, so a link that rejoined every few minutes never
+        let it fire. An alert still open at a restart is kept in a file, so its "arriving
+        again" can still be said (N1). The caller runs this only while the gateway is not
+        deaf."""
         last    = self._last_ctl_temp_time
         alerted = self._temp_feed_alerted
         if alerted is not None:
             if last > alerted:
-                gap = duration_words(last - self._temp_feed_quiet_since)
-                self.logger.info(
-                    f"Room temperatures from the Evohome controller are arriving again "
-                    f"after {gap}")
-                self._send_pushover(
-                    "tempfeed", "Temperatures", TITLE_TEMPS_BACK,
-                    f"Room temperatures from the Evohome controller are arriving again after "
-                    f"{gap}, so the room temperatures in Indigo are up to date again.",
-                    "0", kind=KIND_RESTORED)
-                self._temp_feed_alerted     = None
-                self._temp_feed_quiet_since = 0.0
+                self._say_temp_feed_back(last)
             return
         # Only while everything else is working: a gateway or broker outage already
         # explains the silence, and has alerts of its own.
         if not (self.controller_id and self.mqtt_connected and self.gateway_subscribed
-                and self.gateway_online is True and not self.gateway_deaf):
+                and self.gateway_online is True):
             return
-        since = max(last, self._rx_listen_since)
-        if now - since < TEMP_FEED_SILENT_SECONDS:
+        quiet = self._listening.listened(last, now)
+        if quiet < TEMP_FEED_SILENT_SECONDS:
             return
+        since = last if last else now - quiet
         self._temp_feed_alerted     = now
         self._temp_feed_quiet_since = since
+        self._temp_feed_from_before = False
+        self._save_temp_feed_state()
         gap = duration_words(now - since)
         self.logger.warning(
             f"The Evohome controller {self.controller_id} is still being heard, but it has "
@@ -2328,15 +2567,89 @@ class Plugin(indigo.PluginBase):
             f"The room temperatures in Indigo are not being updated until they arrive again.",
             "0", kind=KIND_OFFLINE)
 
+    def _say_temp_feed_back(self, last):
+        """The room temperatures are arriving again after an alert: say so once, and close
+        the alert. Across a restart the plugin cannot know when they came back, so it says
+        when they stopped instead of how long they were away."""
+        if self._temp_feed_from_before:
+            stopped = clock_words(self._temp_feed_quiet_since)
+            if (datetime.fromtimestamp(self._temp_feed_quiet_since).date()
+                    != datetime.fromtimestamp(last).date()):
+                stopped += f" on {self._day_words(self._temp_feed_quiet_since)}"
+            line = (f"Room temperatures from the Evohome controller are arriving again. They "
+                    f"had stopped at {stopped}, and the plugin restarted since, so they may "
+                    f"have come back sooner")
+            body = (f"Room temperatures from the Evohome controller are arriving again, so "
+                    f"the room temperatures in Indigo are up to date again. They had stopped "
+                    f"at {stopped}, and the plugin restarted since, so they may have come "
+                    f"back sooner.")
+        else:
+            gap  = duration_words(last - self._temp_feed_quiet_since)
+            line = (f"Room temperatures from the Evohome controller are arriving again "
+                    f"after {gap}")
+            body = (f"Room temperatures from the Evohome controller are arriving again after "
+                    f"{gap}, so the room temperatures in Indigo are up to date again.")
+        self.logger.info(line)
+        self._send_pushover("tempfeed", "Temperatures", TITLE_TEMPS_BACK, body, "0",
+                            kind=KIND_RESTORED)
+        self._temp_feed_alerted     = None
+        self._temp_feed_quiet_since = 0.0
+        self._temp_feed_from_before = False
+        self._save_temp_feed_state()
+
+    @staticmethod
+    def _day_words(epoch):
+        """A date as a person says it: "6 December"."""
+        when = datetime.fromtimestamp(epoch)
+        return f"{when.day} {when.strftime('%B')}"
+
+    def _temp_feed_path(self):
+        """Beside the valve record: <install>/Preferences/Plugins/<bundle id>/."""
+        return _os.path.join(_os.path.dirname(self._trv_state_path()), TEMP_FEED_FILENAME)
+
+    def _save_temp_feed_state(self):
+        """Keep an open room-temperature alert in a file, or remove the file once the alert
+        is closed. Never raises."""
+        try:
+            path = self._temp_feed_path()
+            if self._temp_feed_alerted is None:
+                try:
+                    _os.remove(path)
+                except FileNotFoundError:
+                    pass
+                return
+            _write_json_atomic(path, {"alerted":     self._temp_feed_alerted,
+                                      "quiet_since": self._temp_feed_quiet_since})
+        except Exception as exc:
+            self.logger.debug(f"Could not save the room-temperature alert: {exc}")
+
+    def _load_temp_feed_state(self):
+        """At startup, take back a room-temperature alert that was still open when the
+        plugin stopped. No file is the normal case; a damaged one is set aside with one
+        line, and then nothing closes the old alert, as before the file was kept."""
+        try:
+            with open(self._temp_feed_path(), "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+            alerted, since = float(raw["alerted"]), float(raw["quiet_since"])
+        except FileNotFoundError:
+            return
+        except Exception as exc:
+            self.logger.warning(f"The record of an open room-temperature alert could not be "
+                                f"read, so it was ignored: {exc}")
+            return
+        self._temp_feed_alerted     = alerted
+        self._temp_feed_quiet_since = since
+        self._temp_feed_from_before = True
+
     def _queue_setpoint(self, zone_idx, setpoint_c, until=None):
         """Accept the latest intent per zone; the worker spaces physical sends.
 
         A renewal of an unconfirmed command at the same temperature (a new end time, as
         EvoHomeControl sends each hour) keeps the old command's give-up clock, so a
-        five-minute control cycle cannot wipe out every failure. It is still sent at least
-        once before that clock can give it up (07-12-2026, findings 67 and 110): a renewal
-        arriving as the clock ran out was given up unsent, and the caller was told it
-        "could not be queued for the gateway".
+        five-minute control cycle cannot wipe out every failure, and the newest end time
+        replaces the old one. It is still sent at least once before that clock can give it
+        up (07-12-2026, findings 67 and 110): a renewal arriving as the clock ran out was
+        given up unsent, and the caller was told it "could not be queued for the gateway".
 
         The times are time.monotonic(). If sending raises, the zone's earlier intent is put
         back and the error goes to the caller, which answers it as a refusal (finding 69).
@@ -2463,7 +2776,8 @@ class Plugin(indigo.PluginBase):
 
     def _send_next_setpoint(self, now):
         """One paced send, `now` being time.monotonic(): the oldest waiting setting first,
-        then resends, then an ask for a zone's mode report (finding 19)."""
+        then resends, then an ask for a zone's mode report (finding 19), then an ask for a
+        zone's name (finding 97)."""
         with self.pending_lock:
             items = {z: dict(r) for z, r in self.pending_setpoints.items()}
         held = self._gateway_unusable()
@@ -2515,7 +2829,8 @@ class Plugin(indigo.PluginBase):
                     first is None or now - rec["last"] >= SETPOINT_RESEND_SECONDS):
                 ready.append((rec["sends"] > 0, rec.get("last") or rec.get("queued", 0), zone_idx, rec))
         asks = self._waiting_mode_asks(now)
-        if held or not self.mqtt_connected or not (ready or asks):
+        names = self._waiting_name_asks()
+        if held or not self.mqtt_connected or not (ready or asks or names):
             return
         # The main loop runs every MAIN_LOOP_SLEEP seconds, so allow a second of slack:
         # a strict 5 s test against a 5 s loop skips every other pass and doubles the gap.
@@ -2523,7 +2838,10 @@ class Plugin(indigo.PluginBase):
                 and now - self._last_setpoint_send < SETPOINT_SEND_GAP_SECONDS - 1):
             return
         if not ready:
-            self._send_mode_ask(asks[0], now)
+            if asks:
+                self._send_mode_ask(asks[0], now)
+            else:
+                self._send_name_ask(names[0], now)
             return
         _, _, zone_idx, rec = min(ready)
         if self._publish_setpoint(zone_idx, rec["sp"], rec.get("until")):
@@ -2718,6 +3036,10 @@ class Plugin(indigo.PluginBase):
             opcode      = fields[6].strip().upper()
             payload_hex = fields[8].strip().upper() if len(fields) > 8 else ""
 
+            # Which controller addresses which relay, from any verb: the controller asking
+            # its relay (RQ) is dropped just below, and is the plainest sign whose it is.
+            self._note_relay_owner(fields)
+
             # Only process informational and reply messages
             if verb not in ("I", "RP"):
                 return
@@ -2786,12 +3108,39 @@ class Plugin(indigo.PluginBase):
         except Exception as exc:
             self.logger.debug(f"Could not note TRV packet: {exc}")
 
+    def _note_relay_owner(self, fields):
+        """Note a controller addressing a relay, or a relay answering a controller.
+
+        A relay's own reports are broadcasts naming no controller, so until this review
+        every 13: relay in radio range was made a device, a neighbour's included, and a second one
+        stopped ours showing the boiler demand (07-12-2026, finding 92). Now a relay is made
+        a device only once our own controller has been heard addressing it. MQTT thread:
+        touches only relay_owners, under relay_lock; never raises."""
+        try:
+            pair = relay_controller_pair(fields)
+            if pair is None:
+                return
+            ctl, relay = pair
+            with self.relay_lock:
+                owners = self.relay_owners.setdefault(relay, set())
+                if ctl not in owners and len(owners) < 4:   # bounded: a few at most
+                    owners.add(ctl)
+        except Exception as exc:
+            self.logger.debug(f"Could not note whose relay a frame names: {exc}")
+
     def _note_relay_packet(self, fields, payload_hex, opcode):
         """Record what the boiler relay and the controller said about the boiler.
 
         MQTT thread: touches only relay_heard / boiler_demand, under relay_lock, and makes
         no Indigo call. Any packet from a relay proves it is alive; only a 3EF0 says
         whether it is closed. Wrapped whole so it can never cost the zone decode.
+
+        A switch is dated only when both sides of it were heard within the hour the state
+        stands for (finding 93): after a restart, or after a gap longer than that, the
+        relay may have switched at any moment nobody heard, so no time is claimed.
+        Boiler demand is taken only from our own controller, once it is known, and each
+        figure is stamped so it can age out (finding 94); a 'not known' reading replaces
+        the figure rather than being dropped.
         """
         try:
             now = time.time()
@@ -2802,9 +3151,16 @@ class Plugin(indigo.PluginBase):
                 level = parse_relay_state(payload_hex) if opcode == OPCODE_ACTUATOR_STATE else None
                 with self.relay_lock:
                     rec = self.relay_heard.setdefault(
-                        addr, {"heard": None, "level": None, "level_ts": None})
+                        addr, {"first": now, "heard": None, "level": None, "level_ts": None,
+                               "switch_ts": None})
                     rec["heard"] = now
                     if level is not None:
+                        was, was_ts = rec["level"], rec["level_ts"]
+                        if was is None or was_ts is None \
+                                or now - was_ts > RELAY_SILENT_MINUTES * 60:
+                            rec["switch_ts"] = None          # nothing heard to switch from
+                        elif relay_is_closed(was) != relay_is_closed(level):
+                            rec["switch_ts"] = now           # both sides heard
                         rec["level"] = level
                         rec["level_ts"] = now
                 if opcode == OPCODE_ACTUATOR_STATE:
@@ -2812,13 +3168,17 @@ class Plugin(indigo.PluginBase):
                 return
             ctrl = controller_source(fields)
             if (ctrl and opcode in (OPCODE_HEAT_DEMAND, OPCODE_RELAY_DEMAND)
-                    and (not self.controller_id or ctrl == self.controller_id)):
-                pct = parse_boiler_demand(payload_hex)
+                    and self.controller_id and ctrl == self.controller_id):
+                if is_boiler_demand_unknown(payload_hex):
+                    pct = RELAY_DEMAND_UNKNOWN
+                else:
+                    pct = parse_boiler_demand(payload_hex)
                 if pct is None:
                     return
                 key = "heat" if opcode == OPCODE_HEAT_DEMAND else "relay"
                 with self.relay_lock:
                     self.boiler_demand[key] = pct
+                    self.boiler_demand_ts[key] = now
                 self.logger.debug(f"{opcode}: boiler {key} demand {pct}%")
         except Exception as exc:
             self.logger.debug(f"Could not note relay packet: {exc}")
@@ -2866,16 +3226,6 @@ class Plugin(indigo.PluginBase):
                               f"zone can have, so it was not taken as a reading")
         return False
 
-    def _extract_controller_id(self, fields):
-        """
-        Find the Evohome controller address in DEV1/DEV2/DEV3 message fields.
-        Controller device class is '01' (Evohome controller / system manager).
-        """
-        for field in fields[3:6]:
-            if field.startswith("01:") and field != "--:------":
-                return field
-        return ""
-
     def _parse_opcode_30c9(self, fields, payload_hex, ts):
         """
         30C9 - Zone temperatures.
@@ -2884,7 +3234,8 @@ class Plugin(indigo.PluginBase):
 
         Temperature source priority:
         - Controller-sourced 30C9 (controller_id non-empty, i.e. contains '01:xxxxxx'):
-          The Evohome controller broadcasts I 30C9 036 every ~60 s covering all 12 zones.
+          The Evohome controller broadcasts I 30C9 about every 3 minutes, covering every
+          zone (036 bytes for twelve; measured 07-12-2026, see TEMP_FEED_SILENT_SECONDS).
           It reports the DESIGNATED zone-thermostat TRV's reading for each zone —
           one authoritative temperature per zone.  Always accepted.
         - TRV-sourced 30C9 (controller_id empty, packet from individual 04:xxxxxx device):
@@ -2980,8 +3331,11 @@ class Plugin(indigo.PluginBase):
         2349 - Zone mode / override. Single zone per message (7+ bytes):
           byte 0:   zone_idx
           bytes 1-2: setpoint (same encoding as 30C9/2309)
-          byte 3:   mode code (0x00=schedule, 0x02=permanent override, others)
-          bytes 4+: mode-specific (until datetime - not needed for v1.0)
+          byte 3:   mode code (ZONE_MODE_NAMES: 0x00 schedule, 0x02 permanent override,
+                    0x04 temporary override, others)
+          bytes 4+: for a temporary override, its end time. _decode_2349_until reads it,
+                    and it is needed: it confirms the plugin's own commands and tells them
+                    from changes made by hand.
         """
         if len(payload_hex) < 8:   # need at least 4 bytes = 8 hex chars
             return
@@ -3052,10 +3406,10 @@ class Plugin(indigo.PluginBase):
         Name bytes after the first 0x00 are padding and should be stripped.
 
         Example:
-          Payload: 00002C6F66666963650000000000000000000000000000
+          Payload: 00004C6976696E6720526F6F6D000000000000000000
           zone_idx = 0x00 = 0
           padding  = 0x00
-          name_hex = "2C6F666669636500..." -> decode -> "Living Room" (strip nulls)
+          name_hex = "4C6976696E6720526F6F6D00..." -> decode -> "Living Room" (strip nulls)
         """
         if len(payload_hex) < 6:
             # Need at least zone_idx + padding + 1 char of name
@@ -3238,7 +3592,7 @@ class Plugin(indigo.PluginBase):
 
         Called when a 2309 (setpoint-only) message arrives. Does NOT update zoneMode —
         a 2309 packet carries no mode information. The controller broadcasts I 2309 for all
-        zones every ~60 s regardless of mode; inferring 'schedule' from it would overwrite
+        zones regularly, whatever the mode; inferring 'schedule' from it would overwrite
         a valid 'permanent override' state. zoneMode is updated ONLY from 2349 broadcasts.
         If a 2349 arrives in the same poll cycle, _apply_mode_update() runs instead.
         """
@@ -3393,10 +3747,11 @@ class Plugin(indigo.PluginBase):
             if new_mode == "permanent override":
                 how = "until it is changed back"
             elif new_end:
+                # With the date when the end is not today (07-12-2026, finding 138): a change
+                # for several days, made in the app, read as if it ended today.
                 try:
-                    how = "until " + timetable.clock(
-                        int(new_end[11:13]) * 60 + int(new_end[14:16]))
-                except (ValueError, IndexError):
+                    how = "until " + self._end_words(datetime.strptime(new_end, "%Y-%m-%d %H:%M"))
+                except (ValueError, TypeError):
                     how = "for now"
             else:
                 how = "until the next timetable change"
@@ -3458,7 +3813,11 @@ class Plugin(indigo.PluginBase):
         taken, and returns (sent, held); None for any other report.
 
         Only a report within seconds counts: a person who turns a valve while ours waits
-        keeps our end time, and that change is still theirs (1.18.0)."""
+        keeps our end time, and that change is still theirs (1.18.0). And a report of an
+        earlier setting of ours, with the same mode and end time, is that setting landing
+        late, not a limit: two settings a few seconds apart, or two timed ones in the same
+        minute, would otherwise drop the newer one from the queue with a false warning
+        (07-12-2026, audit of batch B2, N1)."""
         rx       = data.get("rx")
         reported = data.get("setpoint")
         if rx is None or reported is None:
@@ -3474,6 +3833,12 @@ class Plugin(indigo.PluginBase):
                 return None
             if abs(rec["sp"] - reported) < SETPOINT_MATCH_C:
                 return None
+            now = time.time()
+            for sp, at, until in self._sent_history.get(zone_idx, ()):
+                if (abs(sp - reported) < SETPOINT_MATCH_C
+                        and now - at <= SOURCE_WINDOW_SECONDS
+                        and self._command_mode(until) == (want_mode, want_until)):
+                    return None
             del self.pending_setpoints[zone_idx]
         return rec["sp"], reported
 
@@ -3511,8 +3876,8 @@ class Plugin(indigo.PluginBase):
 
         Indigo's state writes clear a device's error by default. The only error this
         plugin sets is "valve silent", owned by _write_trv_states, and a routine zone
-        write — a controller temperature broadcast about once a minute — used to wipe it
-        within the minute, so Device Health Monitor rarely saw it. Every write except the
+        write (a controller temperature broadcast, about every 3 minutes) used to wipe it
+        within minutes, so Device Health Monitor rarely saw it. Every write except the
         valve code's own setErrorStateOnServer now leaves the error alone.
 
         The official docs show clearErrorState only on the single-state
@@ -3674,8 +4039,8 @@ class Plugin(indigo.PluginBase):
         if waiting is None:
             return
         outcome, reason = self._pushover_try(waiting, sender, tag)
-        if outcome == "slow":
-            return          # still being handed over: _collect_pushover_job records it
+        if outcome in ("slow", "settled"):
+            return          # still being handed over, or an earlier try's answer settled it
         if outcome == "absent":
             self.alert_outbox.discard(sender)
             self.logger.warning(
@@ -3696,7 +4061,14 @@ class Plugin(indigo.PluginBase):
         This waits PUSHOVER_WAIT_SECONDS; a send still going after that is "slow", and
         _collect_pushover_job records its outcome on a later pass. One hand-over at a time,
         and none while PUSHOVER_STUCK_MAX earlier ones have never answered.
+
+        A slow hand-over that has finished is collected first (audit of batch B1, N3), so an
+        alert raised in the same pass is not refused as waiting behind it and sent a minute
+        late. "settled" means that answer dealt with this very message.
         """
+        self._collect_pushover_job(time.time())
+        if sender and self.alert_outbox.pending.get(sender) is not waiting:
+            return "settled", ""
         try:
             pushover = indigo.server.getPlugin(PUSHOVER_PLUGIN_ID)
             if not pushover or not pushover.isEnabled():
@@ -3753,7 +4125,8 @@ class Plugin(indigo.PluginBase):
     def _collect_pushover_job(self, now):
         """Record a hand-over that was still going when _pushover_try stopped waiting.
         One with no answer after PUSHOVER_ABANDON_SECONDS counts as failed, so the outbox
-        tries it again. Main thread only."""
+        tries it again, and is watched in case it finishes after all. Main thread only."""
+        self._collect_abandoned_pushovers(now)
         job = self._pushover_job
         if job is None:
             return
@@ -3761,16 +4134,56 @@ class Plugin(indigo.PluginBase):
             if now - job["started"] < PUSHOVER_ABANDON_SECONDS:
                 return
             self._pushover_stuck.append(job["thread"])
+            self._pushover_abandoned.append(job)
             outcome, reason = "failed", (f"the Pushover plugin had not answered after "
                                          f"{duration_words(now - job['started'])}")
         else:
             outcome, reason = self._pushover_outcome(job)
         self._pushover_job = None
-        sender = job["sender"]
-        if self.alert_outbox.pending.get(sender) is not job["message"]:
-            return          # a newer message from the same sender has replaced it
-        line = self.alert_outbox.record(sender, outcome == "sent", now, reason)
-        self._log_alert_line(job["tag"] or self._ALERT_TAGS.get(sender, "Alerts"), line)
+        sender, message = job["sender"], job["message"]
+        tag = job["tag"] or self._ALERT_TAGS.get(sender, "Alerts")
+        if self.alert_outbox.pending.get(sender) is message:
+            line = self.alert_outbox.record(sender, outcome == "sent", now, reason)
+            self._log_alert_line(tag, line)
+            return
+        # A newer message from the same sender replaced this one while it was being handed
+        # over (audit of batch B1, N4). If it went through, nothing is lost. If it failed,
+        # say so, and a waiting "back" message names the lost "offline" one.
+        if outcome == "sent":
+            if message.get("delivered"):
+                self._say_pushover_twice(tag, message)
+            return
+        self.logger.warning(f"[{tag}] An alert could not be handed to the Pushover plugin, "
+                            f"and a newer one has replaced it: {message['title']} - "
+                            f"{explain_failure(reason)}")
+        self.alert_outbox.note_lost(sender, message)
+
+    def _collect_abandoned_pushovers(self, now):
+        """A hand-over given up on after PUSHOVER_ABANDON_SECONDS can still finish (audit of
+        batch B1, N4). If it went through before a later try did, the retries stop. If a
+        later try went through as well, say the alert may have arrived twice. One that
+        failed was counted as failed when it was given up on, so nothing more is said."""
+        for job in [j for j in self._pushover_abandoned if not j["thread"].is_alive()]:
+            self._pushover_abandoned.remove(job)
+            outcome, _reason = self._pushover_outcome(job)
+            if outcome != "sent":
+                continue
+            sender, message = job["sender"], job["message"]
+            tag = job["tag"] or self._ALERT_TAGS.get(sender, "Alerts")
+            if message.get("delivered"):
+                self._say_pushover_twice(tag, message)
+            elif self.alert_outbox.pending.get(sender) is message:
+                line = self.alert_outbox.record(sender, True, now)
+                self._log_alert_line(tag, line)
+            else:
+                message["delivered"] = True
+                self.logger.info(f"[{tag}] An alert the Pushover plugin had not answered for "
+                                 f"{duration_words(now - job['started'])} went through after "
+                                 f"all: {message['title']}")
+
+    def _say_pushover_twice(self, tag, message):
+        self.logger.info(f"[{tag}] The Pushover plugin took an alert that had already been "
+                         f"handed over again, so it may arrive twice: {message['title']}")
 
     def _log_alert_line(self, tag, line):
         if not line:
@@ -4074,7 +4487,8 @@ class Plugin(indigo.PluginBase):
             try:
                 self.sleep(WD_VERIFY_POLL)
             except self.StopThread:
-                self.logger.debug("[Watchdog] Shutting down mid-verify — state not confirmed")
+                self.logger.debug("[Watchdog] Shutting down mid-verify, so the plug's state "
+                                  "is not confirmed")
                 return None
             except Exception:
                 return None
@@ -4198,6 +4612,7 @@ class Plugin(indigo.PluginBase):
         we leave it alone. We detect the auto-generated name by checking whether it
         matches the pattern 'RAMSES Zone <N>'.
         """
+        self._cancel_name_ask(zone_idx)
         dev = self._find_zone_device(zone_idx)
         if dev is None:
             # Device may not exist yet (name arrived before first temp). Just log.
@@ -4284,7 +4699,8 @@ class Plugin(indigo.PluginBase):
 
     def _publish_setpoint(self, zone_idx, setpoint_c, until=None):
         """
-        Publish a W 2349 permanent-override command to the gateway tx topic.
+        Publish a W 2349 override to the gateway tx topic: a temporary override ending at
+        `until` (13 bytes, mode 0x04) when it is given, else a permanent one (7 bytes).
 
         RAMSES-II W 2349 permanent override format (7 bytes):
           W --- <gw_addr> <controller_id> --:------ 2349 007 ZZXXYYMMFFFFFF
@@ -4320,7 +4736,7 @@ class Plugin(indigo.PluginBase):
                 )
                 return False
 
-            # Encode the W 2349 permanent-override payload (zone + setpoint + mode + no expiry)
+            # Encode the W 2349 payload: zone, setpoint, mode, and the end time or none
             payload_hex = self._encode_2349_setpoint(zone_idx, setpoint_c, until)
             length      = "013" if until is not None else "007"
 
@@ -4361,48 +4777,47 @@ class Plugin(indigo.PluginBase):
             return False
 
     def _request_zone_names(self):
+        """Queue an ask (RQ 0004) for the name of every zone the controller can have. The
+        asks go out one at a time through the paced queue, behind any settings, and each
+        stays queued until it is sent, so none is lost while the broker or gateway is away.
+
+        Until 07-12-2026 (finding 97) all twelve went out back to back the moment the broker
+        connected, and the plugin counted the job done once any one had been handed over.
+
+        Whether the controller answers this ask has not been seen on a live system. ramses_rf
+        asks with two bytes, the zone and 00, where this sends the zone alone. A name the
+        controller broadcasts by itself is taken either way, and until one arrives zoneName
+        comes from the device name (deviceStartComm).
         """
-        Send RQ 0004 for each zone to ask the controller to broadcast zone names.
-        The controller responds with RP 0004 per zone, which is processed by
-        _parse_opcode_0004() — populating the zoneName state on each device.
-        Called once after MQTT connects when a controller_id is first available.
+        with self._setpoint_tx_lock:
+            self._name_asks = list(range(MAX_ZONES))
+        return True
 
-        Returns True if at least one RQ was sent; False if no controller_id yet.
-        """
-        # Find a valid controller_id from any zone device
-        controller_id = ""
-        for zone_idx in range(12):
-            dev = self._find_zone_device(zone_idx)
-            if dev:
-                cid = dev.states.get("zoneControllerId", "")
-                if cid.startswith("01:"):
-                    controller_id = cid
-                    break
+    def _waiting_name_asks(self):
+        """Zones whose name is still to be asked for, once there is a controller and a
+        gateway to ask through; until then they wait. Caller holds _setpoint_tx_lock."""
+        if not str(self.controller_id or "").startswith("01:") or not self.gateway_id:
+            return []
+        return list(self._name_asks)
 
-        if not controller_id:
-            if self.debug:
-                self.logger.debug("RQ 0004: no controller_id available yet - will retry")
-            return False
+    def _send_name_ask(self, zone_idx, now):
+        """Send one ask for a zone's name. Caller holds _setpoint_tx_lock. An ask the broker
+        did not take stays queued for a later pass."""
+        gw = self.gateway_id.replace("-", ":")
+        if not self._publish_raw(f"RQ --- {gw} {self.controller_id} --:------ 0004 001 "
+                                 f"{zone_idx:02X}"):
+            return
+        self._last_setpoint_send = now
+        if zone_idx in self._name_asks:
+            self._name_asks.remove(zone_idx)
+        if not self._name_asks:
+            self.logger.debug("Asked the Evohome controller for the name of every zone")
 
-        success_count = 0
-        for zone_idx in range(12):
-            zone_hex = f"{zone_idx:02X}"
-            gw_addr  = self.gateway_id.replace("-", ":")
-            msg_str  = f"RQ --- {gw_addr} {controller_id} --:------ 0004 001 {zone_hex}"
-            try:
-                with self.mqtt_lock:
-                    if self.mqtt_client and self.mqtt_connected:
-                        topic = self._gateway_tx_topic()
-                        self.mqtt_client.publish(topic, json.dumps({"msg": msg_str}), qos=0)
-                        success_count += 1
-            except Exception as exc:
-                self.logger.warning(f"Error sending RQ 0004 for Zone {zone_idx}: {exc}")
-
-        if success_count:
-            self.logger.debug(
-                f"Sent RQ 0004 for {success_count} zones to populate zoneName states"
-            )
-        return success_count > 0
+    def _cancel_name_ask(self, zone_idx):
+        """The zone's name has arrived, so an ask still waiting for it is not needed."""
+        with self._setpoint_tx_lock:
+            if zone_idx in self._name_asks:
+                self._name_asks.remove(zone_idx)
 
     # --------------------------------------------------------------------------
     # Helpers
@@ -4513,13 +4928,7 @@ class Plugin(indigo.PluginBase):
             with self.trv_lock:
                 data = self.trv.to_dict()
                 self._trv_state_dirty = False
-            path = self._trv_state_path()
-            tmp  = f"{path}.tmp.{_os.getpid()}"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(data, fh, indent=2)
-                fh.flush()
-                _os.fsync(fh.fileno())
-            _os.replace(tmp, path)
+            _write_json_atomic(self._trv_state_path(), data)
         except Exception as exc:
             self.logger.debug(f"Could not save valve records: {exc}")
 
@@ -4535,24 +4944,27 @@ class Plugin(indigo.PluginBase):
         """Write our settings of the last SOURCE_WINDOW_SECONDS to a file, at once and at
         shutdown. Held only in memory, they were lost on a restart, and the controller's
         report of a setting sent just before it was then called a change made by hand.
-        Atomic, like the valve record; never raises."""
+        Atomic, like the valve record; never raises. The snapshot and the write both hold
+        the send lock, so a save at shutdown cannot cross one from a send; the lock is
+        taken with a time limit, so shutdown cannot hang on it (each send saves at once,
+        so a save skipped then loses nothing)."""
         try:
-            now = time.time()
-            with self._setpoint_tx_lock:
+            if not self._setpoint_tx_lock.acquire(timeout=SAVE_LOCK_TIMEOUT_SECONDS):
+                self.logger.debug("The record of settings sent was not saved: a send held "
+                                  "it too long")
+                return
+            try:
+                now   = time.time()
                 zones = {
                     str(zone): [[float(sp), float(at),
                                  until.strftime("%Y-%m-%d %H:%M") if until is not None else None]
                                 for sp, at, until in entries
                                 if now - at <= SOURCE_WINDOW_SECONDS]
                     for zone, entries in self._sent_history.items()}
-            zones = {zone: entries for zone, entries in zones.items() if entries}
-            path = self._sent_history_path()
-            tmp  = f"{path}.tmp.{_os.getpid()}"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump({"zones": zones}, fh, indent=2)
-                fh.flush()
-                _os.fsync(fh.fileno())
-            _os.replace(tmp, path)
+                zones = {zone: entries for zone, entries in zones.items() if entries}
+                _write_json_atomic(self._sent_history_path(), {"zones": zones})
+            finally:
+                self._setpoint_tx_lock.release()
         except Exception as exc:
             self.logger.debug(f"Could not save the record of settings sent: {exc}")
 
@@ -4792,15 +5204,27 @@ class Plugin(indigo.PluginBase):
         except Exception as exc:
             self.logger.warning(f"deviceStartComm: could not seed relay states for '{dev.name}': {exc}")
 
-    def _create_relay_device(self, addr, first):
-        """Create the device for a relay heard on the air. Main thread only."""
-        name = RELAY_DEVICE_NAME if first else f"{RELAY_DEVICE_NAME} {addr}"
-        try:
-            indigo.devices[name]
-            name = f"{RELAY_DEVICE_NAME} {addr}"   # the plain name is already taken
-        except KeyError:
-            pass
-        self.logger.info(f"Auto-creating boiler relay device '{name}' for {addr}")
+    def _create_relay_device(self, addr, first, now=None):
+        """Create the device for a relay of ours heard on the air. Main thread only.
+
+        The first relay is the boiler's while it is the only one; any other is named by
+        its address alone, because a system with two or more relays uses the others for
+        hot water or zone valves, and nothing on the air says which fires the boiler
+        (finding 140). A create that fails is tried again an hour later, and each distinct
+        failure is said once (finding 99): retried every five-second pass, it put about
+        720 ERROR lines an hour into the Event Log."""
+        now = time.time() if now is None else now
+        failed = self._relay_create_failed.get(addr)
+        name = RELAY_DEVICE_NAME if first else f"Relay {addr}"
+        if first:
+            try:
+                indigo.devices[name]
+                name = f"{RELAY_DEVICE_NAME} {addr}"   # the plain name is already taken
+            except KeyError:
+                pass
+        if failed is None:
+            what = "boiler relay" if first else "relay"
+            self.logger.info(f"Auto-creating {what} device '{name}' for {addr}")
         try:
             new_dev = indigo.device.create(
                 protocol=indigo.kProtocol.Plugin,
@@ -4812,8 +5236,18 @@ class Plugin(indigo.PluginBase):
                 folder=self._get_or_create_folder(DEVICE_FOLDER_NAME),
             )
         except Exception as exc:
-            self.logger.error(f"Failed to create the boiler relay device for {addr}: {exc}")
+            failed = self._relay_create_failed.setdefault(addr, {"retry": 0.0, "said": set()})
+            failed["retry"] = now + RELAY_CREATE_RETRY_SECONDS
+            text = str(exc)
+            if text in failed["said"]:
+                self.logger.debug(f"Still could not create the device for relay {addr}: {text}")
+            else:
+                failed["said"].add(text)
+                self.logger.error(f"Could not create the device for relay {addr}, so it is "
+                                  f"tried again in an hour: {text}")
             return None
+        if self._relay_create_failed.pop(addr, None) is not None:
+            self.logger.info(f"The device for relay {addr} was created after all, as '{name}'.")
         with self.relay_lock:
             self.relay_devices[addr] = new_dev.id
         return new_dev
@@ -4827,7 +5261,8 @@ class Plugin(indigo.PluginBase):
             return None
 
     @classmethod
-    def _relay_decision(cls, prev, rec, demand, now, listening_since, listened=None):
+    def _relay_decision(cls, prev, rec, demand, now, listening_since, listened=None,
+                        boiler=True):
         """The states a relay device should hold. Pure: no Indigo call, no clock read.
 
         prev             the device's current states (dict-like)
@@ -4838,25 +5273,36 @@ class Plugin(indigo.PluginBase):
         listened         listened(since, now): seconds of that stretch the plugin could
                          really hear the radio (07-12-2026). Without it the wall clock is
                          used, as before.
+        boiler           False when the system has more than one relay (finding 140)
 
         Returns (states, silent). "When it last switched" is only ever claimed from a switch
-        actually SEEN: the first report after a restart, or after installation, sets the
-        state without inventing a time for it.
+        actually HEARD, both sides of it (finding 93): the first report after a restart, or
+        after installation, or after a gap, sets the state without inventing a time for it.
+
+        A state not reported for the window is "unknown" and onOffState is left alone, so
+        nothing counts burner time from it (finding 91). The state stored before a restart
+        stands for the window after it, as before, then goes the same way.
         """
         window = RELAY_SILENT_MINUTES * 60.0
         heard_live = rec.get("heard") if rec else None
         level      = rec.get("level") if rec else None
-        closed     = relay_is_closed(level)
+        level_ts   = rec.get("level_ts") if rec else None
+        fresh      = level is not None and level_ts is not None and now - level_ts <= window
+        closed     = relay_is_closed(level) if fresh else None
 
         prev_status = prev.get("relayStatus") or "unknown"
-        if closed is None:
-            status = prev_status if prev_status in ("on", "off") else "unknown"
-        else:
+        if closed is not None:
             status = "on" if closed else "off"
+        elif level is None and prev_status in ("on", "off") and now - listening_since <= window:
+            status = prev_status      # nothing reported since our start, and not for long
+        else:
+            status = "unknown"
 
         changed_text = prev.get("relayLastChanged") or ""
-        if closed is not None and prev_status in ("on", "off") and status != prev_status:
-            changed_text = datetime.fromtimestamp(rec["level_ts"]).strftime(RELAY_TS_FORMAT)
+        if closed is not None and status != prev_status:
+            switched = rec.get("switch_ts")
+            changed_text = (datetime.fromtimestamp(switched).strftime(RELAY_TS_FORMAT)
+                            if switched is not None else "")
 
         if listened is None:
             def listened(since, until):
@@ -4877,13 +5323,17 @@ class Plugin(indigo.PluginBase):
                       if heard_ts is not None else (prev.get("relayLastHeard") or ""))
 
         known = {"on": True, "off": False}.get(status)
+        # Worded as not heard once nothing at all has come for the window, whether the relay
+        # or the gateway is to blame; the error state stays for the relay's own silence.
+        quiet = silent or (known is None and heard_ts is not None and now - heard_ts > window)
         states = {
             "relayStatus":      status,
             "relayAnswering":   answering,
             "relayLastHeard":   heard_text,
             "relayLastChanged": changed_text,
-            "relaySummary":     describe_relay(known, cls._parse_relay_ts(changed_text),
-                                               heard_ts, silent, now),
+            "relaySummary":     describe_relay(
+                known, cls._parse_relay_ts(changed_text), heard_ts, quiet, now,
+                boiler=boiler, reported_ts=level_ts if level is not None and not fresh else None),
         }
         if known is not None:
             states["onOffState"] = known
@@ -4893,31 +5343,74 @@ class Plugin(indigo.PluginBase):
                     states[key] = demand[src]
         return states, silent
 
+    @staticmethod
+    def _demand_now(demand, demand_ts, now, listening_since):
+        """The controller's boiler demand as it may be shown now (finding 94): a figure
+        reported within the window stands; an older one is RELAY_DEMAND_UNKNOWN, as is
+        one never reported once the window since our start has passed; None leaves what
+        the device shows (nothing reported since our start, and not for long)."""
+        window = RELAY_SILENT_MINUTES * 60.0
+        out = {}
+        for key in ("heat", "relay"):
+            stamp = demand_ts.get(key)
+            if stamp is None:
+                out[key] = RELAY_DEMAND_UNKNOWN if now - listening_since > window else None
+            elif now - stamp > window:
+                out[key] = RELAY_DEMAND_UNKNOWN
+            else:
+                out[key] = demand.get(key)
+        return out
+
     def _publish_relay_states(self):
-        """Create relay devices as relays are heard, and write their states on change."""
+        """Create relay devices as relays of ours are heard, and write their states on change.
+
+        Only a relay our own controller has been heard addressing is made a device (finding
+        92); a device that already exists is kept whatever it is, so nothing made before
+        this rule, or by hand, goes. Another relay heard for the window is said once, by
+        address, in case it is a neighbour's."""
         now = time.time()
         with self.relay_lock:
-            heard   = {a: dict(r) for a, r in self.relay_heard.items()}
-            demand  = dict(self.boiler_demand)
-            devices = dict(self.relay_devices)
+            heard     = {a: dict(r) for a, r in self.relay_heard.items()}
+            demand    = dict(self.boiler_demand)
+            demand_ts = dict(self.boiler_demand_ts)
+            devices   = dict(self.relay_devices)
+            owners    = {a: set(c) for a, c in self.relay_owners.items()}
 
         for addr in sorted(heard):
-            if addr in self.ignored_relays:
+            if addr in self.ignored_relays or addr in devices:
                 continue
-            if addr not in devices:
-                new_dev = self._create_relay_device(addr, first=not devices)
-                if new_dev is not None:
-                    devices[addr] = new_dev.id
+            if not self.controller_id or self.controller_id not in owners.get(addr, ()):
+                first = heard[addr].get("first") or now
+                if addr not in self._relay_not_ours_said \
+                        and now - first > RELAY_SILENT_MINUTES * 60:
+                    self._relay_not_ours_said.add(addr)
+                    self.logger.info(
+                        f"A relay, {addr}, has been heard for an hour, but this system's "
+                        f"Evohome controller has not been heard addressing it, so no device "
+                        f"was made for it: it may be a neighbour's.")
+                continue
+            failed = self._relay_create_failed.get(addr)
+            if failed is not None and now < failed["retry"]:
+                continue
+            new_dev = self._create_relay_device(addr, first=not devices, now=now)
+            if new_dev is not None:
+                devices[addr] = new_dev.id
 
         # Demand is the controller's, for the FC (heat source) domain. With one relay on
         # the system that relay IS the boiler; with more, nothing here says which one is,
-        # so the demand is not written rather than put on the wrong device.
+        # so the demand is not written rather than put on the wrong device, and no relay
+        # is said to call the boiler (finding 140).
         attribute = len(devices) == 1
         if not attribute and devices and not self._relay_demand_note:
             self._relay_demand_note = True
-            self.logger.info(f"{len(devices)} relays heard - boiler demand is not shown on "
-                             "any of them, because the radio traffic does not say which "
-                             "one fires the boiler")
+            self.logger.info(f"This system has {count_words(len(devices))} relays, so boiler "
+                             f"demand is not shown on either, and neither is said to call the "
+                             f"boiler: the radio traffic does not say which one fires it."
+                             if len(devices) == 2 else
+                             f"This system has {count_words(len(devices))} relays, so boiler "
+                             f"demand is not shown on any of them, and none is said to call "
+                             f"the boiler: the radio traffic does not say which one fires it.")
+        shown = self._demand_now(demand, demand_ts, now, self._relay_listening_since)
 
         for addr, dev_id in devices.items():
             try:
@@ -4930,10 +5423,11 @@ class Plugin(indigo.PluginBase):
             if not dev.enabled:
                 continue
             states, silent = self._relay_decision(
-                dev.states, heard.get(addr), demand if attribute else None,
-                now, self._relay_listening_since, self._listening.listened)
+                dev.states, heard.get(addr), shown if attribute else None,
+                now, self._relay_listening_since, self._listening.listened,
+                boiler=attribute)
             self._write_relay_states(dev, states, silent, now)
-            self._account_relay_hour(dev, states, now)
+            self._account_relay_hour(dev, states, now, boiler=attribute)
 
     def _save_ignored_relays(self):
         try:
@@ -4958,46 +5452,68 @@ class Plugin(indigo.PluginBase):
         return True
 
     @staticmethod
-    def _relay_hour_sentence(name, hour_start, on_secs, calls):
-        """One plain sentence about an hour of the boiler relay, or None for a quiet hour."""
+    def _relay_hour_sentence(name, hour_start, on_secs, calls, boiler=True):
+        """One plain sentence about an hour of a relay, or None for a quiet hour.
+
+        hour_start is the local start of the hour, its fold telling the two 1am hours of
+        the October change apart; the end is read from the real hour after it, so the hour
+        the clocks go forward reads "between midnight and 2am" (finding 100). A relay that
+        may not be the boiler's is worded as closed, not as calling the boiler (finding 140).
+        """
         minutes = int(round(on_secs / 60.0))
         if minutes == 0 and calls == 0:
             return None
         start = timetable.clock(hour_start.hour * 60)
-        end = timetable.clock(((hour_start.hour + 1) % 24) * 60)
+        repeated = (hour_start.replace(fold=0).timestamp()
+                    != hour_start.replace(fold=1).timestamp())
+        if repeated:
+            end = timetable.clock(((hour_start.hour + 1) % 24) * 60)
+            when = ", after the clocks went back" if hour_start.fold else \
+                ", before the clocks went back"
+        else:
+            end = timetable.clock(datetime.fromtimestamp(hour_start.timestamp() + 3600).hour * 60)
+            when = ""
         if minutes >= 60:
             span = "the whole hour"
         elif minutes == 0:
             span = "under a minute"
         else:
             span = f"{minutes} minute{'s' if minutes != 1 else ''}"
+        word = "call" if boiler else "spell"
         if calls == 0:
             count = ", carrying on from the hour before"
         elif calls == 1:
-            count = ", in one call"
+            count = f", in one {word}"
         else:
-            count = f", in {calls} separate calls"
-        return f"{name}: the boiler was called for heat for {span} between {start} and {end}{count}."
+            count = f", in {calls} separate {word}s"
+        what = "the boiler was called for heat" if boiler else "the relay was closed"
+        return f"{name}: {what} for {span} between {start} and {end}{when}{count}."
 
-    def _account_relay_hour(self, dev, states, now):
+    def _account_relay_hour(self, dev, states, now, boiler=True):
         """Add this pass to the relay's hour, and log the hour just finished once a new one
-        starts. Replaces the line per switch (about 12 an hour in winter) with one an hour."""
-        is_on = bool(states.get("onOffState"))
-        local = datetime.fromtimestamp(now)
-        hour = local.replace(minute=0, second=0, microsecond=0)
+        starts. Replaces the line per switch (about 12 an hour in winter) with one an hour.
+
+        Only a state the plugin can vouch for counts: an unknown one writes no onOffState,
+        so it adds no burner time (finding 91). Hours are told apart by the real moment
+        they start, not their clock reading, so the two 1am hours of the October change
+        are two hours, not one of up to 120 minutes (finding 100)."""
+        is_on = states.get("onOffState") is True
+        hour = datetime.fromtimestamp(now).replace(minute=0, second=0, microsecond=0)
+        key = int(hour.timestamp())
         rec = self._relay_hours.get(dev.id)
         if rec is None:
-            self._relay_hours[dev.id] = {"hour": hour, "on_secs": 0.0,
+            self._relay_hours[dev.id] = {"hour": hour, "key": key, "on_secs": 0.0,
                                          "calls": 1 if is_on else 0, "last": now, "on": is_on}
             return
         gap = max(0.0, min(now - rec["last"], 60.0))   # a stalled loop must not invent burner time
         if rec["on"]:
             rec["on_secs"] += gap
-        if hour != rec["hour"]:
-            line = self._relay_hour_sentence(dev.name, rec["hour"], rec["on_secs"], rec["calls"])
+        if key != rec.get("key"):
+            line = self._relay_hour_sentence(dev.name, rec["hour"], rec["on_secs"], rec["calls"],
+                                             boiler=boiler)
             if line:
                 self.logger.info(line)
-            rec.update(hour=hour, on_secs=0.0, calls=0)
+            rec.update(hour=hour, key=key, on_secs=0.0, calls=0)
         if is_on and not rec["on"]:
             rec["calls"] += 1
         rec.update(last=now, on=is_on)
@@ -5070,7 +5586,7 @@ class Plugin(indigo.PluginBase):
             try:
                 val = int(str(prefs.get(key, default)).strip())
             except (ValueError, TypeError):
-                self.logger.warning(f"Invalid value for '{key}' — using default {default}")
+                self.logger.warning(f"Invalid value for '{key}', so the default {default} is used")
                 return default
             return max(lo, min(hi, val))
 
@@ -5079,8 +5595,8 @@ class Plugin(indigo.PluginBase):
         secret_port = self._secret_broker_port()
         if MQTT_BROKER and secret_port is None and str(MQTT_PORT).strip() not in ("", "0"):
             self.logger.warning(
-                f"MQTT_PORT in IndigoSecrets.py is not a port number ({MQTT_PORT!r}) — "
-                "using the Broker Port from Configure instead"
+                f"MQTT_PORT in IndigoSecrets.py is not a port number ({MQTT_PORT!r}), "
+                "so the Broker Port from Configure is used instead"
             )
         self.broker_port     = secret_port or _as_int("mqtt_broker_port", 1883, 1, 65535)
         self.broker_username = MQTT_USERNAME or prefs.get("mqtt_username",    "").strip()
@@ -5119,8 +5635,8 @@ class Plugin(indigo.PluginBase):
             self.wd_last_cycle_ts = 0.0
         if self.wd_enabled and not self.wd_plug_id:
             self.logger.warning(
-                "Power-cycle watchdog is enabled but no plug device is selected — "
-                "watchdog is inactive until one is chosen in Configure"
+                "Power-cycle watchdog is enabled but no plug device is selected, so "
+                "the watchdog does nothing until one is chosen in Configure"
             )
 
         if not self.broker_host:
@@ -5219,7 +5735,7 @@ class Plugin(indigo.PluginBase):
         listening = listened(self._trv_listening_since, now)
         indigo.server.log(f"  Listening for: {int(listening // 60)} minutes")
         if not addrs:
-            indigo.server.log("  Nothing heard yet — valves transmit only when they have "
+            indigo.server.log("  Nothing heard yet: valves transmit only when they have "
                               "something to say, so give it a while.")
             return True
         for zone in zones:
@@ -5250,7 +5766,7 @@ class Plugin(indigo.PluginBase):
             for addr in gone:
                 self.trv.forget(addr)
         if not gone:
-            indigo.server.log("[TRV] Nothing to forget — no valve has been silent for a week.")
+            indigo.server.log("[TRV] Nothing to forget: no valve has been silent for a week.")
             return True
         # Recompute from scratch: a forgotten valve changes its zone's summary.
         self._trv_published.clear()

@@ -26,6 +26,7 @@ LONDON  = ZoneInfo("Europe/London")
 class FakeZone:
     def __init__(self, zone=7, name="Bedroom 3 Radiator"):
         self.id, self.name, self.address, self.enabled = 1000 + zone, name, str(zone), True
+        self.deviceTypeId = "ramsesZoneThermostat"
         self.states = {"zoneControllerId": OURS, "setpointHeat": 20.0,
                        "zoneMode": "schedule", "zoneOverrideUntil": ""}
 

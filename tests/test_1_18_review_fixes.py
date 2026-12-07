@@ -26,6 +26,7 @@ GATEWAY = "18:203052"
 class FakeZone:
     def __init__(self, states=None):
         self.id, self.name, self.address, self.enabled = 1006487156, "Bedroom 3 Radiator", "7", True
+        self.deviceTypeId = "ramsesZoneThermostat"
         self.states = {"zoneControllerId": OURS, "setpointHeat": 20.5,
                        "zoneMode": "schedule", "zoneOverrideUntil": ""}
         self.states.update(states or {})

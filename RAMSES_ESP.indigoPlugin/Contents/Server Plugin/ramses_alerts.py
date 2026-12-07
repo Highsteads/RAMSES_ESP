@@ -19,7 +19,8 @@
 #
 # 1.1 (07-12-2026): "delivered" means handed to the Pushover plugin, which is all this plugin
 # can see, so the log says that and no more. The words helpers below turn numbers into the
-# words a person says, for the Pushover texts.
+# words a person says, for the Pushover texts. Later the same day: a message notes when it was
+# delivered, and note_lost() covers an "offline" message that failed after it was replaced.
 
 from datetime import datetime
 
@@ -172,6 +173,7 @@ class AlertOutbox:
             return None
         if delivered:
             del self.pending[sender]
+            message["delivered"] = True       # a late answer from an earlier try reads this
             if message["failures"] == 0:
                 return ("info", f"Alert handed to the Pushover plugin: {message['title']}")
             waited = _minutes_words(now - message["raised"])
@@ -187,6 +189,22 @@ class AlertOutbox:
             f"Trying again every {_minutes_words(self.retry_seconds)} "
             f"for up to {_minutes_words(self.give_up_seconds)}",
         )
+
+    def note_lost(self, sender, message):
+        """An "offline" message that a newer one replaced while it was still being handed
+        over turned out not to be sent (07-12-2026, audit of batch B1, N4). queue() only knew
+        of tries that had failed before the replacement. A "restored" message still waiting
+        says so, as queue() would have made it say; one already sent cannot be changed, and
+        the caller's log line is then the record."""
+        if message.get("kind") != KIND_OFFLINE or message.get("delivered"):
+            return
+        waiting = self.pending.get(sender)
+        if waiting is None or waiting["kind"] != KIND_RESTORED:
+            return
+        if "could not be sent" not in waiting["body"]:
+            waiting["body"] = (f"{waiting['body'].rstrip().rstrip('.')}. The earlier alert "
+                               f"about this, raised at {clock_words(message['raised'])}, "
+                               f"could not be sent.")
 
     def give_up(self, now):
         """Drop every message that has waited too long. Returns one log line for each."""

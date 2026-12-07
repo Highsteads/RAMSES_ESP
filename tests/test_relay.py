@@ -36,6 +36,8 @@ CTRL_SYNC  = "043  I --- 01:123456 --:------ 01:123456 3B00 002 FCC8"
 CTRL_HEAT  = "043  I --- 01:123456 --:------ 01:123456 3150 002 FC{lvl}"
 CTRL_RELAY = "043  I --- 01:123456 --:------ 01:123456 0008 002 FC{lvl}"
 TRV_DEMAND = "050  I --- 04:124335 --:------ 01:123456 3150 002 03{lvl}"
+# Our controller asking our relay for its state: what makes a relay ours (finding 92).
+CTRL_ASKS  = "045 RQ --- 01:123456 13:123456 --:------ 3EF0 001 00"
 
 NOW = datetime(2026, 9, 27, 12, 0, 0).timestamp()
 HOUR = 3600.0
@@ -144,6 +146,7 @@ def test_a_sync_proves_life_but_not_state(plug):
 
 
 def test_controller_demand_is_recorded(plug):
+    plug.controller_id = "01:123456"
     _feed(plug, CTRL_HEAT.format(lvl="64"), CTRL_RELAY.format(lvl="C8"))
     assert plug.boiler_demand == {"heat": 50, "relay": 100}
 
@@ -154,11 +157,13 @@ def test_a_zone_demand_is_not_boiler_demand(plug):
 
 
 def test_a_request_is_ignored(plug):
-    _feed(plug, "045 RQ --- 01:123456 13:123456 --:------ 3EF0 001 00")
-    assert plug.relay_heard == {}
+    _feed(plug, CTRL_ASKS)
+    assert plug.relay_heard == {}         # the controller asking proves nothing about the relay
+    assert plug.relay_owners == {"13:123456": {"01:123456"}}
 
 
 def test_a_bad_relay_packet_costs_nothing_else(plug):
+    plug.controller_id = "01:123456"
     _feed(plug, "060  I --- 13:123456 --:------ 13:123456 3EF0 003 ZZ",
           CTRL_HEAT.format(lvl="00"))
     assert plug.boiler_demand["heat"] == 0
@@ -184,7 +189,7 @@ def test_the_first_report_sets_the_state_without_inventing_a_switch(rp):
 def test_a_seen_switch_records_when(rp):
     ts = NOW - 60
     states, _ = _decide(rp, prev={"relayStatus": "off"},
-                        rec={"heard": ts, "level": 100, "level_ts": ts})
+                        rec={"heard": ts, "level": 100, "level_ts": ts, "switch_ts": ts})
     assert states["relayStatus"] == "on" and states["onOffState"] is True
     assert states["relayLastChanged"] == datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
     assert states["relaySummary"].startswith("Calling the boiler for heat since ")
@@ -311,6 +316,10 @@ def fake(plug, rp, monkeypatch):
     monkeypatch.setattr(rp.indigo.device, "create", create)
     monkeypatch.setattr(plug, "_get_or_create_folder", lambda _name: 1)
     plug._batch_keeps_error = True
+    # Our controller, and its relay: a relay is made a device only once our own controller
+    # has been heard addressing it (finding 92).
+    plug.controller_id = "01:123456"
+    _feed(plug, CTRL_ASKS)
     return plug, devices, created
 
 
@@ -328,9 +337,12 @@ def test_a_second_relay_is_named_by_address_and_demand_goes_nowhere(fake):
     plug, _devices, created = fake
     _feed(plug, RELAY_OFF, CTRL_HEAT.format(lvl="64"))
     plug._publish_relay_states()
-    _feed(plug, "060  I --- 13:999999 --:------ 13:999999 3EF0 003 0000FF")
+    _feed(plug, "045 RQ --- 01:123456 13:999999 --:------ 3EF0 001 00",
+          "060  I --- 13:999999 --:------ 13:999999 3EF0 003 0000FF")
     plug._publish_relay_states()
-    assert [d.name for d in created] == ["Boiler Relay", "Boiler Relay 13:999999"]
+    # The second one may be a hot-water or zone-valve relay, so it is not called the
+    # boiler's (finding 140).
+    assert [d.name for d in created] == ["Boiler Relay", "Relay 13:999999"]
     # Demand was written while there was one relay; once there are two it is not
     # moved onto either of them.
     _feed(plug, CTRL_HEAT.format(lvl="C8"))

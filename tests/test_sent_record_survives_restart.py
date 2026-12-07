@@ -140,3 +140,64 @@ def test_the_record_is_kept_under_the_install_folder_only(plug, monkeypatch, ins
     plug._validate_and_publish_setpoint(dev, 21.0, "set")
     files = [p for p in tmp_path.rglob("*") if p.is_file()]
     assert files == [_record_file(install_folder)]
+
+
+# ==========================================================================
+# Audit of batch B2, N5: the temporary file and the send lock
+# ==========================================================================
+
+def test_each_save_writes_through_a_temporary_file_of_its_own(plug, rp, monkeypatch,
+                                                               install_folder):
+    """Named by process id alone, a save from a send and one at shutdown at the same
+    moment could share a temporary file and spoil each other."""
+    made = []
+    real = rp.tempfile.mkstemp
+
+    def spy(*args, **kwargs):
+        fd, name = real(*args, **kwargs)
+        made.append(name)
+        return fd, name
+
+    monkeypatch.setattr(rp.tempfile, "mkstemp", spy)
+    plug._sent_history = {7: [(21.0, time.time(), None)]}
+    plug._save_sent_history()
+    plug._save_sent_history()
+    record = _record_file(install_folder)
+    assert len(made) == 2 and made[0] != made[1]
+    assert all(str(record.parent) == str(type(record)(name).parent) for name in made)
+    assert sorted(p.name for p in record.parent.iterdir()) == ["sent_history.json"]
+    assert json.loads(record.read_text())["zones"]["7"][0][0] == 21.0
+
+
+def test_a_failed_save_leaves_no_temporary_file(plug, rp, monkeypatch, install_folder):
+    def broken(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(rp.json, "dump", broken)
+    plug._sent_history = {7: [(21.0, time.time(), None)]}
+    plug._save_sent_history()                       # never raises
+    folder = _record_file(install_folder).parent
+    assert list(folder.iterdir()) == []
+
+
+def test_a_save_does_not_wait_for_ever_on_a_send(plug, rp, monkeypatch):
+    """The shutdown save takes the send lock with a time limit, so it cannot hang there."""
+    import threading
+    monkeypatch.setattr(rp, "SAVE_LOCK_TIMEOUT_SECONDS", 0.2)
+    plug._sent_history = {7: [(21.0, time.time(), None)]}
+    held, done = threading.Event(), threading.Event()
+
+    def sender():
+        with plug._setpoint_tx_lock:
+            held.set()
+            done.wait(3)
+
+    thread = threading.Thread(target=sender, daemon=True)
+    thread.start()
+    assert held.wait(2)
+    start = time.monotonic()
+    plug._save_sent_history()
+    took = time.monotonic() - start
+    done.set()
+    thread.join(5)
+    assert took < 1.5, f"the save waited {took:.1f} s for the send lock"

@@ -59,6 +59,27 @@ def controller_source(fields):
     return src if src.startswith(CONTROLLER_ADDRESS_PREFIX) else None
 
 
+def relay_controller_pair(fields):
+    """(controller, relay) when this frame is one of them addressing the other, else None.
+
+    A relay's own reports are broadcasts that name no controller, so they cannot say whose
+    relay it is; a frame sent from a controller to a relay, or from a relay to a controller,
+    can (07-12-2026, finding 92). Any verb counts: the controller asking its relay (RQ) is
+    the plainest sign, and the plugin's verb filter would otherwise drop it.
+    """
+    if len(fields) < 6:
+        return None
+    src = fields[3].strip()
+    for dst in (fields[4].strip(), fields[5].strip()):
+        if dst in ("--:------", src):
+            continue
+        if src.startswith(CONTROLLER_ADDRESS_PREFIX) and is_relay_address(dst):
+            return src, dst
+        if is_relay_address(src) and dst.startswith(CONTROLLER_ADDRESS_PREFIX):
+            return dst, src
+    return None
+
+
 def _level_to_percent(raw):
     """0-200 to a whole percentage, None for 'not known'."""
     if raw == LEVEL_UNKNOWN:
@@ -98,6 +119,13 @@ def parse_boiler_demand(payload_hex):
         return None
 
 
+def is_boiler_demand_unknown(payload_hex):
+    """True for an FC (boiler) entry whose level is 'not known' (0xFF): a reading that the
+    demand is not known, which replaces any earlier figure (finding 94)."""
+    payload = (payload_hex or "").strip().upper()
+    return len(payload) == 4 and payload == DOMAIN_BOILER + f"{LEVEL_UNKNOWN:02X}"
+
+
 def relay_is_closed(level):
     """True when the relay is closed (calling the boiler), None when not known."""
     if level is None:
@@ -124,21 +152,31 @@ def _when(ts, now):
     return f"{then.day} {then.strftime('%b')} at {_clock(ts)}"
 
 
-def describe(closed, changed_ts, heard_ts, silent, now):
+def describe(closed, changed_ts, heard_ts, silent, now, boiler=True, reported_ts=None):
     """One plain-English line for the device list.
 
-    closed      True / False / None (not known)
-    changed_ts  when the relay was last SEEN to switch, or None
-    heard_ts    when the relay last spoke at all, or None
-    silent      True when it has been quiet for longer than it ever should be
+    closed       True / False / None (not known)
+    changed_ts   when the relay was last SEEN to switch, or None
+    heard_ts     when the relay last spoke at all, or None
+    silent       True when it has been quiet for longer than it ever should be
+    boiler       False when the system has more than one relay, so this one may work a
+                 hot-water or zone valve rather than fire the boiler (finding 140)
+    reported_ts  when it last reported its state, when that report is too old to stand
     """
+    what = "the boiler relay" if boiler else "the relay"
     if heard_ts is None:
-        return "Not heard from the boiler relay yet"
+        return f"Not heard from {what} yet"
     if silent:
-        return f"The boiler relay has not been heard since {_when(heard_ts, now)}"
+        return f"{what[0].upper()}{what[1:]} has not been heard since {_when(heard_ts, now)}"
     if closed is None:
-        return "Heard from the boiler relay, state not reported yet"
-    word = "Calling the boiler for heat" if closed else "Not calling for heat"
+        if reported_ts is not None:
+            return (f"Heard from {what}, but it has not reported its state since "
+                    f"{_when(reported_ts, now)}")
+        return f"Heard from {what}, state not reported yet"
+    if boiler:
+        word = "Calling the boiler for heat" if closed else "Not calling for heat"
+    else:
+        word = "Relay closed" if closed else "Relay open"
     if changed_ts is None:
         return word
     return f"{word} since {_when(changed_ts, now)}"

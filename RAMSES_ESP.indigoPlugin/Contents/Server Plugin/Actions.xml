@@ -22,8 +22,11 @@
 		</ConfigUI>
 	</Action>
 
-	<!-- Read every zone's timetable from the Evohome controller now (1.13.0). -->
-	<Action id="readTimetables" uiPath="PluginActions">
+	<!-- Read every zone's timetable from the Evohome controller now (1.13.0).
+	     No uiPath here or on requestZoneUpdate (07-12-2026, finding 143): the official
+	     docs list only DeviceActions, NotificationActions and hidden, and with none Indigo
+	     puts the action in the plugin's own submenu, which is where these belong. -->
+	<Action id="readTimetables">
 		<Name>Read Evohome Timetables Now</Name>
 		<CallbackMethod>action_read_timetables</CallbackMethod>
 	</Action>
@@ -31,7 +34,7 @@
 	<!-- Request immediate zone update from controller.
 	     The setZoneSetpoint custom action has been replaced by Indigo's built-in
 	     thermostat Set Heat Setpoint action (via actionControlThermostat callback). -->
-	<Action id="requestZoneUpdate" uiPath="PluginActions">
+	<Action id="requestZoneUpdate">
 		<Name>Request Zone Update</Name>
 		<CallbackMethod>action_request_zone_update</CallbackMethod>
 		<ConfigUI>

@@ -7,6 +7,23 @@ nav_order: 12
 
 The newest version is at the top.
 
+## 1.19.6 — 7 December 2026
+
+The third batch of fixes from the deep review of the heating plugins: the boiler relay, the timetable and zone name reads, the Configure dialog, the alerts and the notes, and the items from the audits of the first two batches.
+
+- A newer setting of the plugin's is no longer dropped when the radio report of an earlier one lands late, and no false warning about the room's limit is given for it.
+- Set Temperature for a While refuses a disabled zone or a device that is not a zone, and gives the reason. An error inside it is now always answered with the same words, with the detail in the Event Log once per room.
+- Once the boiler relay's state or the demand figures are an hour old, they read Not known yet or unknown instead of an old value.
+- A new relay device is made only for a relay your own controller talks to. Any other relay heard for an hour is named once in the Event Log as possibly a neighbour's.
+- With two or more relays, none is said to call the boiler, new ones are named "Relay 13:...", and on the October clock-change night each 1am hour gets its own line.
+- Read Evohome Timetables Now with the gateway away says why and reads when it can, and a read that partly failed is repeated the same day after a restart.
+- Zone name requests go out one at a time, five seconds apart, behind temperature settings.
+- Saving Configure no longer resets the watchdog's daily count or brings back deleted relays.
+- The room temperature alert survives a restart, and a gateway that keeps rejoining the broker no longer hides it.
+- A Pushover that answers late stops the retries, and a hand change that ends on another day names the day.
+- Read Evohome Timetables Now and Request Zone Update now sit in the plugin's own action submenu.
+- Log text is plain ASCII, and the comments, docstrings and help pages match what the code does.
+
 ## 1.19.5 — 7 December 2026
 
 The second batch of fixes from the deep review of the heating plugins: how settings are sent and confirmed, how the controller's reports are read, and who is said to have made a change.

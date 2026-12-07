@@ -22,6 +22,7 @@ GATEWAY = "18:203052"
 class FakeZone:
     def __init__(self, states=None):
         self.id, self.name, self.address, self.enabled = 1006487156, "Bedroom 3 Radiator", "7", True
+        self.deviceTypeId = "ramsesZoneThermostat"
         self.states = {"zoneControllerId": OURS, "setpointHeat": 8.0,
                        "zoneMode": "temporary override", "zoneOverrideUntil": "2026-10-14 00:00"}
         self.states.update(states or {})
@@ -55,11 +56,20 @@ def _report(plug, setpoint, mode, until=""):
 
 def test_a_change_nobody_here_sent_is_by_hand(zone):
     plug, dev = zone
-    _report(plug, 21.0, "temporary override", "2026-10-05 22:00")
+    _report(plug, 21.0, "temporary override", datetime.now().strftime("%Y-%m-%d 22:00"))
     assert dev.states["setpointSource"] == "manual"
     assert dev.states["setpointChangedAt"]
     line = plug.logger.info.call_args.args[0]
     assert "21 degrees until 10pm from outside Indigo" in line
+
+
+def test_a_change_by_hand_ending_another_day_says_the_day(zone):
+    """A change for several days, made in the app, read as if it ended today (finding 138)."""
+    plug, dev = zone
+    end = datetime.now() + timedelta(days=3)
+    _report(plug, 21.0, "temporary override", end.strftime("%Y-%m-%d 22:00"))
+    line = plug.logger.info.call_args.args[0]
+    assert f"21 degrees until 10pm on {end.day} {end.strftime('%B')} from outside Indigo" in line
 
 
 def test_our_own_command_is_ours(zone):

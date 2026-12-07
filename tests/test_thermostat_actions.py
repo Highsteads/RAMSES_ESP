@@ -25,6 +25,7 @@ GATEWAY = "18:123456"
 class FakeZone:
     def __init__(self, setpoint=20.0):
         self.id, self.name, self.address, self.enabled = 1000007, "Bedroom 3 Radiator", "7", True
+        self.deviceTypeId = "ramsesZoneThermostat"
         self.heatSetpoint = setpoint
         self.states = {"zoneControllerId": OURS, "setpointHeat": setpoint,
                        "zoneMode": "schedule", "zoneOverrideUntil": ""}
@@ -142,10 +143,36 @@ def test_an_error_inside_the_timed_action_is_answered_as_a_refusal(zone, monkeyp
 
     monkeypatch.setattr(plug, "_find_zone_device", lookup_fails)
     result = plug.action_set_temporary_setpoint(_action(dev, setpoint="21", minutes="120"), dev)
-    assert result == {"accepted": False,
-                      "reason": "RAMSES ESP hit an error: the device lookup failed"}
-    assert "Bedroom 3 Radiator" in plug.logger.error.call_args.args[0]
+    # A fixed reason, so a caller that warns whenever the reason changes warns once; the
+    # error itself, with its traceback, is in RAMSES ESP's own line (audit of batch B2, N7).
+    assert result == {"accepted": False, "reason": "RAMSES ESP hit an error, see its log"}
+    said = plug.logger.error.call_args.args[0]
+    assert "Bedroom 3 Radiator" in said and "the device lookup failed" in said
+    assert "Traceback" in said
     assert 7 not in plug.pending_setpoints, "a refused setting could still go out later"
+
+
+def test_the_same_error_is_logged_once_per_zone_until_a_call_gets_through(zone, monkeypatch):
+    plug, dev = zone
+    real = plug._find_zone_device
+    texts = ["the device lookup failed"]
+
+    def lookup_fails(_zone):
+        raise RuntimeError(texts[0])
+
+    monkeypatch.setattr(plug, "_find_zone_device", lookup_fails)
+    for _ in range(3):
+        plug.action_set_temporary_setpoint(_action(dev, setpoint="21", minutes="120"), dev)
+    assert plug.logger.error.call_count == 1
+    texts[0] = "something else broke"
+    plug.action_set_temporary_setpoint(_action(dev, setpoint="21", minutes="120"), dev)
+    assert plug.logger.error.call_count == 2, "a new error for the zone is said"
+    monkeypatch.setattr(plug, "_find_zone_device", real)
+    assert plug.action_set_temporary_setpoint(
+        _action(dev, setpoint="21", minutes="120"), dev)["accepted"] is True
+    monkeypatch.setattr(plug, "_find_zone_device", lookup_fails)
+    plug.action_set_temporary_setpoint(_action(dev, setpoint="22", minutes="120"), dev)
+    assert plug.logger.error.call_count == 3, "after a call got through, it is said again"
 
 
 def test_an_error_leaves_the_earlier_setting_waiting(zone, monkeypatch):
@@ -162,12 +189,40 @@ def test_an_error_leaves_the_earlier_setting_waiting(zone, monkeypatch):
     assert plug.pending_setpoints[7] is earlier
 
 
-def test_a_bad_zone_address_is_a_refusal_too(zone):
+@pytest.mark.parametrize("address", ["not a zone", "", "12", "-1"])
+def test_a_bad_zone_address_is_a_refusal_too(zone, address):
     plug, dev = zone
-    dev.address = "not a zone"
+    dev.address = address
     result = plug.action_set_temporary_setpoint(_action(dev, setpoint="21", minutes="120"), dev)
-    assert result["accepted"] is False
-    assert result["reason"].startswith("RAMSES ESP hit an error: ")
+    assert result == {"accepted": False, "reason": "the device has no zone number"}
+    assert plug.mqtt_client.publish.call_count == 0
+    assert plug.pending_setpoints == {}
+
+
+# ==========================================================================
+# Finding 107: the timed action checks the device as the thermostat path does
+# ==========================================================================
+
+def test_the_timed_action_refuses_a_disabled_zone(zone):
+    plug, dev = zone
+    dev.enabled = False
+    for _ in range(2):
+        result = plug.action_set_temporary_setpoint(_action(dev, setpoint="21", minutes="120"),
+                                                    dev)
+        assert result == {"accepted": False, "reason": "the zone is disabled"}
+    assert plug.mqtt_client.publish.call_count == 0
+    assert plug.pending_setpoints == {}
+    said = [w for w in _warnings(plug) if "Bedroom 3 Radiator" in w]
+    assert len(said) == 1, "EvoHomeControl calls every cycle, so it is said once"
+
+
+def test_the_timed_action_refuses_a_device_that_is_not_a_zone(zone):
+    plug, dev = zone
+    dev.deviceTypeId = "ramsesBoilerRelay"
+    result = plug.action_set_temporary_setpoint(_action(dev, setpoint="21", minutes="120"), dev)
+    assert result == {"accepted": False, "reason": "the device is not a RAMSES ESP zone"}
+    assert plug.mqtt_client.publish.call_count == 0
+    assert "Bedroom 3 Radiator" in plug.logger.error.call_args.args[0]
 
 
 # ==========================================================================
