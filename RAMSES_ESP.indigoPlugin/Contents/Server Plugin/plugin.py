@@ -7,7 +7,7 @@
 #              message stream, and creates/updates Indigo custom devices for each zone.
 # Author:      CliveS & Claude Opus 5, Claude Opus 5.5, Claude Fable 5.2
 # Date:        07-12-2026 UK
-# Version:     1.19.11
+# Version:     1.19.12
 #
 # Release history: docs/changelog.md in the repository.
 

@@ -28,7 +28,7 @@ If the plugin cannot create a relay's device, the Event Log gives the reason onc
 | Shown as | What it means |
 |---|---|
 | **On / off** | Whether the relay is closed and calling the boiler for heat. This is what the device list shows. |
-| **Boiler Call For Heat** | The same answer in words: **Calling for heat**, **Not calling for heat**, or **Not known yet** until the relay first reports, and again once it has not reported its state for an hour. |
+| **Call For Heat** | The same answer in words: **Calling for heat**, **Not calling for heat**, or **Not known yet** until the relay first reports, and again once it has not reported its state for an hour. |
 | **Relay Summary** | One plain sentence, such as *Calling the boiler for heat since 7:05am*. |
 | **Relay Last Switched** | When the relay was last seen to switch. A switch counts only when the plugin heard the relay both before and after it, so the first report after installing, after a restart or after a long gap does not invent a time. |
 | **Relay Last Heard** | When the relay last sent anything at all. Updated at most every ten minutes, to keep the SQL Logger quiet. |
@@ -43,7 +43,7 @@ The controller sends the two demand figures about every twenty minutes. They rea
 
 As well as announcing each switch, the relay repeats its state every ten minutes, whether the boiler is running or not. If it has not been heard for an hour, the plugin marks it **Silent**, sets the device's error state to **relay silent**, and says so once in the Event Log. Device Health Monitor and anything else that watches error states will see it. The error clears as soon as the relay is heard again.
 
-Once the relay's state is an hour old, for whatever reason, **Boiler Call For Heat** reads **Not known yet** and the summary says when the relay last reported it. The on or off shown in the device list stays as it was, but no burner time is counted for the hourly line until the relay reports again.
+Once the relay's state is an hour old, for whatever reason, **Call For Heat** reads **Not known yet** and the summary says when the relay last reported it. The on or off shown in the device list stays as it was, but no burner time is counted for the hourly line until the relay reports again.
 
 The hour counts only time the plugin could really hear the radio, so neither a restart nor a spell with the gateway offline or the broker lost makes a working relay look silent.
 

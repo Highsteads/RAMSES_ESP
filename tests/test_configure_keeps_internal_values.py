@@ -80,6 +80,16 @@ def test_the_timestamp_switch_is_saved_at_once(opened):
     assert plug.pluginPrefs["timestampEnabled"] is False
 
 
+def test_the_timestamp_switch_is_staged_before_it_is_saved(opened):
+    """Heating review B10 (B9 audit, M9b): the save must already see the new value. Saved
+    before the value is staged, it writes the old one and the switch is lost all the same."""
+    plug, _snapshot = opened
+    seen = []
+    plug.savePluginPrefs = lambda: seen.append(plug.pluginPrefs["timestampEnabled"])
+    plug.menuToggleTimestamps()
+    assert seen == [False]
+
+
 def test_a_timestamp_switch_that_cannot_be_saved_still_flips(opened):
     plug, _snapshot = opened
     plug.savePluginPrefs = lambda: 1 / 0

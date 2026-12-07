@@ -7,9 +7,17 @@ nav_order: 12
 
 The newest version is at the top.
 
+## 1.19.12 — 7 December 2026
+
+Heating deep review batch B10: labels and tests, from the audit of 1.19.11.
+
+- The relay device no longer assumes it is the boiler relay. A house with more than one Evohome relay, such as one for hot water, gets a device of this kind for each, so its state now reads **Call For Heat**, its trigger **Call for heat changed**, and the note in its settings says it can be any Evohome relay.
+- New tests check that the Timestamps in Log switch is saved with its new value, and that this page opens with the plugin's own version.
+- The 1.19.11 entry below now says only what is known about the longer asks.
+
 ## 1.19.11 — 7 December 2026
 
-Heating deep review batch B9. When RAMSES ESP asks the Evohome controller for a zone's name (0004) or its mode (2349), the ask now carries two bytes, the zone number followed by 00, which is the form a Honeywell HR92 valve uses and the one ramses_rf sends. Until now it sent the zone number alone, and the controller may well have been ignoring those asks. The Timestamps in Log menu switch is also saved straight away, rather than waiting for the plugin to shut down cleanly.
+Heating deep review batch B9. When RAMSES ESP asks the Evohome controller for a zone's name (0004) or its mode (2349), the ask now carries two bytes, the zone number followed by 00. That is how ramses_rf asks for both when it polls a controller, and for the zone name it is the only form ramses_rf's message rules list, the one a Honeywell HR92 valve uses. Until now RAMSES ESP sent the zone number alone. Whether the controller answered that shorter form has not been checked. The Timestamps in Log menu switch is also saved straight away, rather than waiting for the plugin to shut down cleanly.
 
 ## 1.19.10 — 7 December 2026
 

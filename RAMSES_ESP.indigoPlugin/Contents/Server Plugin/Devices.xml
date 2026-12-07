@@ -27,9 +27,9 @@ The device address is the zone index (0-11).</Label>
 		</ConfigUI>
 		<States>
 			<!-- Built-in thermostat states provided automatically by Indigo:
-			       temperatureInput1  — current zone temperature
-			       setpointHeat       — heat setpoint
-			       hvacHeaterIsOn     — heater active flag
+			       temperatureInput1  - current zone temperature
+			       setpointHeat       - heat setpoint
+			       hvacHeaterIsOn     - heater active flag
 			     These are updated directly by the plugin. -->
 
 			<!-- Zone operating mode from RAMSES-II: "schedule" or "permanent override" -->
@@ -154,7 +154,7 @@ The device address is the zone index (0-11).</Label>
 			     are the only states that can tell you a valve has died. -->
 
 			<!-- -1 means "not reported". A new Integer state is born as 0, and 0% is the
-			     most alarming value in the range — a valve that is transmitting cannot be
+			     most alarming value in the range - a valve that is transmitting cannot be
 			     in a battery-flat state, so 0 could only ever be a lie. -->
 			<State id="trvBattery">
 				<ValueType>Integer</ValueType>
@@ -164,7 +164,7 @@ The device address is the zone index (0-11).</Label>
 
 			<!-- Both of these are THREE-valued, not boolean, and that is the whole point.
 			     A freshly created Boolean state materialises as FALSE, so a zone whose valve
-			     has simply not spoken yet would assert "silent" and "battery fine" — the
+			     has simply not spoken yet would assert "silent" and "battery fine" - the
 			     first is a fault that is not happening and the second is reassurance nobody
 			     earned. A List gives "unknown" somewhere to live, and Indigo generates a
 			     boolean sub-state per option (trvStatus.silent, trvBatteryWarn.low) so a
@@ -173,13 +173,13 @@ The device address is the zone index (0-11).</Label>
 			     THEY ARE NAMED trvStatus / trvBatteryWarn AND NOT trvOnline / trvBatteryLow
 			     BECAUSE INDIGO WILL NOT CHANGE A STATE'S TYPE IN PLACE. Those two shipped
 			     as Booleans earlier in this version's development; declaring them here as
-			     Lists and calling stateListOrDisplayStateIdChanged() did NOT re-type them —
+			     Lists and calling stateListOrDisplayStateIdChanged() did NOT re-type them -
 			     measured live on all twelve zones, still bool after a restart. Worse, the
 			     server then REFUSED the whole updateStatesOnServer batch that carried the
 			     word "unknown" into a boolean, silently and with nothing in either log, so
 			     the other states written beside them were lost too. A new id is created
 			     with the declared type, which is the only route that works. Do not rename
-			     these back, and never change a shipped state's ValueType — add a new id. -->
+			     these back, and never change a shipped state's ValueType - add a new id. -->
 
 			<State id="trvBatteryWarn">
 				<ValueType>
@@ -247,7 +247,7 @@ The device address is the zone index (0-11).</Label>
 			<Field type="checkbox" id="SupportsStatusRequest" defaultValue="false" hidden="true"/>
 			<Field type="checkbox" id="AllowOnStateChange"    defaultValue="false" hidden="true"/>
 			<Field id="relayInfo" type="label" fontSize="small">
-				<Label>This device shows when the Evohome boiler relay is calling the boiler for heat. The RAMSES ESP plugin creates it the first time it hears the relay, and the address is the relay's radio address. Nothing needs setting here.</Label>
+				<Label>This device shows when an Evohome relay is calling for heat: the boiler relay, or another such as one for hot water. The RAMSES ESP plugin creates it the first time it hears the relay, and the address is the relay's radio address. Nothing needs setting here.</Label>
 			</Field>
 		</ConfigUI>
 		<States>
@@ -263,8 +263,8 @@ The device address is the zone index (0-11).</Label>
 						<Option value="off">Not calling for heat</Option>
 					</List>
 				</ValueType>
-				<TriggerLabel>Boiler call for heat changed</TriggerLabel>
-				<ControlPageLabel>Boiler Call For Heat</ControlPageLabel>
+				<TriggerLabel>Call for heat changed</TriggerLabel>
+				<ControlPageLabel>Call For Heat</ControlPageLabel>
 			</State>
 
 			<State id="relayAnswering">

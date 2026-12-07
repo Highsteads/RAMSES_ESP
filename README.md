@@ -2,7 +2,7 @@
 
 **See and control your Honeywell Evohome heating from Indigo, locally over radio, with no Honeywell account or cloud.**
 
-**Version:** 1.19.11 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later, a RAMSES-ESP gateway and an MQTT broker
+**Version:** 1.19.12 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later, a RAMSES-ESP gateway and an MQTT broker
 
 **[Read the full guide](https://highsteads.github.io/RAMSES_ESP/)** — setting up, what everything means, and what to do when something goes wrong.
 
@@ -44,7 +44,9 @@ The [full guide](https://highsteads.github.io/RAMSES_ESP/) goes through each ste
 
 ## What's new
 
-**v1.19.11** — Asks to the Evohome controller for a zone's name or mode now carry two bytes, the zone number followed by 00, the form Honeywell's own valves use, and the Timestamps in Log switch is saved straight away.
+**v1.19.12** — The relay device's labels no longer assume it is the boiler relay, as a hot-water relay gets a device of the same kind, so its state now reads Call For Heat. New tests check that the Timestamps in Log switch is saved with its new value.
+
+**v1.19.11** — Asks to the Evohome controller for a zone's name or mode now carry two bytes, the zone number followed by 00, as ramses_rf asks for them, and the Timestamps in Log switch is saved straight away.
 
 **v1.19.10** — The seventh batch from a deep review of the heating plugins, wording only. When a damaged room-temperature alert record cannot be moved aside, the warning now gives the read error and the move error separately.
 
