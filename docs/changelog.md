@@ -7,6 +7,12 @@ nav_order: 12
 
 The newest version is at the top.
 
+## 1.19.10 — 7 December 2026
+
+The seventh batch from the deep review of the heating plugins: the wording of one warning and two test checks, from the audit of the sixth batch.
+
+- If the record of an open room-temperature alert cannot be read and cannot be moved aside, the warning now gives the read error and the move error separately.
+
 ## 1.19.9 — 7 December 2026
 
 The sixth batch from the deep review of the heating plugins: the wording of one warning and a test, from the audit of the fifth batch.

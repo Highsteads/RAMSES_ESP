@@ -226,6 +226,8 @@ def test_temperatures_back_after_a_restart_still_close_the_alert(feed, rp, monke
     assert [s["title"] for s in sent] == [rp.TITLE_TEMPS_LOST]
     clock[0] += 600
     again, sent2 = _restarted(rp, clock, monkeypatch)
+    import os
+    assert os.path.exists(again._temp_feed_path()), "a good record was moved after loading"
     _run(again, clock, 600)
     assert sent2 == [], "a second 'stopped' alert for the same spell"
     _temps(again)
@@ -271,8 +273,8 @@ def test_a_damaged_record_is_warned_of_once_and_set_aside(feed, rp, monkeypatch)
         fh.write("{not json")
     again, _sent2 = _restarted(rp, clock, monkeypatch)
     assert any("could not be read" in c.args[0] for c in again.logger.warning.call_args_list)
-    assert any("set aside as temp_feed.json.bad" in c.args[0]
-               for c in again.logger.warning.call_args_list)
+    assert len([c for c in again.logger.warning.call_args_list
+                if "temp_feed.json.bad" in c.args[0]]) == 1
     assert not os.path.exists(path) and os.path.exists(path + ".bad")
     third, _sent3 = _restarted(rp, clock, monkeypatch)
     assert not [c for c in third.logger.warning.call_args_list
@@ -302,6 +304,8 @@ def test_a_path_that_fails_while_setting_the_record_aside_does_not_stop_startup(
             if "could not be read" in c.args[0]]
     assert len(said) == 1
     assert "set aside" not in said[0] and "could not be moved" in said[0]
+    assert "(Expecting property name" in said[0], said[0]
+    assert said[0].endswith("moved aside: no preferences folder"), said[0]
 
 
 def test_a_rename_that_fails_does_not_claim_the_record_was_set_aside(feed, rp, monkeypatch):
@@ -321,4 +325,6 @@ def test_a_rename_that_fails_does_not_claim_the_record_was_set_aside(feed, rp, m
             if "could not be read" in c.args[0]]
     assert len(said) == 1
     assert "set aside" not in said[0] and "could not be moved" in said[0]
+    assert "(Expecting property name" in said[0], said[0]
+    assert said[0].endswith("moved aside: read-only folder"), said[0]
     assert os.path.exists(path), "a failed move left the file where it was"
