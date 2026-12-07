@@ -7,6 +7,10 @@ nav_order: 12
 
 The newest version is at the top.
 
+## 1.19.11 — 7 December 2026
+
+Heating deep review batch B9. When RAMSES ESP asks the Evohome controller for a zone's name (0004) or its mode (2349), the ask now carries two bytes, the zone number followed by 00, which is the form a Honeywell HR92 valve uses and the one ramses_rf sends. Until now it sent the zone number alone, and the controller may well have been ignoring those asks. The Timestamps in Log menu switch is also saved straight away, rather than waiting for the plugin to shut down cleanly.
+
 ## 1.19.10 — 7 December 2026
 
 The seventh batch from the deep review of the heating plugins: the wording of one warning and two test checks, from the audit of the sixth batch.

@@ -7,7 +7,7 @@
 #              message stream, and creates/updates Indigo custom devices for each zone.
 # Author:      CliveS & Claude Opus 5, Claude Opus 5.5, Claude Fable 5.2
 # Date:        07-12-2026 UK
-# Version:     1.19.10
+# Version:     1.19.11
 #
 # Release history: docs/changelog.md in the repository.
 
@@ -2983,7 +2983,9 @@ class Plugin(indigo.PluginBase):
         if not controller.startswith("01:") or not self.gateway_id:
             return
         gw = self.gateway_id.replace("-", ":")
-        if self._publish_raw(f"RQ --- {gw} {controller} --:------ 2349 001 {zone_idx:02X}"):
+        # Two payload bytes, the zone then 00, as ramses_rf polls 2349 (07-12-2026, heating
+        # review B9): a one-byte ask, sent until 1.19.10, may go unanswered.
+        if self._publish_raw(f"RQ --- {gw} {controller} --:------ 2349 002 {zone_idx:02X}00"):
             self._last_setpoint_send = now
             self._mode_asked_at[zone_idx] = now
             self.logger.debug(f"Zone {zone_idx}: asked the controller for its zone mode, as "
@@ -4845,8 +4847,10 @@ class Plugin(indigo.PluginBase):
         """Send one ask for a zone's name. Caller holds _setpoint_tx_lock. An ask the broker
         did not take stays queued for a later pass."""
         gw = self.gateway_id.replace("-", ":")
-        if not self._publish_raw(f"RQ --- {gw} {self.controller_id} --:------ 0004 001 "
-                                 f"{zone_idx:02X}"):
+        # Two payload bytes, the zone then 00: the form a Honeywell HR92 valve sends and
+        # ramses_rf polls with (07-12-2026, heating review B9). Until 1.19.10 this sent one.
+        if not self._publish_raw(f"RQ --- {gw} {self.controller_id} --:------ 0004 002 "
+                                 f"{zone_idx:02X}00"):
             return
         self._last_setpoint_send = now
         if zone_idx in self._name_asks:
@@ -5824,6 +5828,12 @@ class Plugin(indigo.PluginBase):
         prefs = self.pluginPrefs
         prefs["timestampEnabled"] = self.timestamp_enabled
         self.pluginPrefs = prefs
+        # Saved at once, as the deleted-relay list is (07-12-2026, heating review B9): left for
+        # the flush at shutdown, the switch was lost if the plugin host stopped any other way.
+        try:
+            self.savePluginPrefs()
+        except Exception as exc:
+            self.logger.debug(f"Could not save the timestamp setting: {exc}")
         if self._ts_filter:
             self._ts_filter.enabled = self.timestamp_enabled
         state = "ON" if self.timestamp_enabled else "OFF"

@@ -59,8 +59,10 @@ def test_names_are_asked_one_at_a_time_for_every_zone(sender, rp):
     assert len(_sent(plug, "0004")) == 1
     _passes(plug, clock, rp.MAX_ZONES + 3)
     asks = _sent(plug, "0004")
-    assert [int(m[7], 16) for m in asks] == list(range(rp.MAX_ZONES))
+    assert [int(m[7][:2], 16) for m in asks] == list(range(rp.MAX_ZONES))
     assert all(m[0] == "RQ" and m[3] == "01:123456" for m in asks)
+    # Two payload bytes, the zone then 00, as a Honeywell HR92 asks (heating review B9).
+    assert all(m[6] == "002" and len(m[7]) == 4 and m[7].endswith("00") for m in asks)
 
 
 def test_name_asks_wait_while_the_broker_is_away(sender, rp):
@@ -101,7 +103,7 @@ def test_a_name_that_arrives_cancels_its_waiting_ask(sender, rp, monkeypatch):
     monkeypatch.setattr(plug, "_write_states", lambda dev, states: None)
     plug._apply_zone_name_update(7, "Kitchen")
     _passes(plug, clock, rp.MAX_ZONES + 2)
-    zones = [int(m[7], 16) for m in _sent(plug, "0004")]
+    zones = [int(m[7][:2], 16) for m in _sent(plug, "0004")]
     assert 7 not in zones and len(zones) == rp.MAX_ZONES - 1
 
 

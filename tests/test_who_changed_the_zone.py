@@ -21,7 +21,7 @@ import pytest
 
 OURS    = "01:123456"
 GATEWAY = "18:123456"
-ASK_7   = f"RQ --- {GATEWAY} {OURS} --:------ 2349 001 07"
+ASK_7   = f"RQ --- {GATEWAY} {OURS} --:------ 2349 002 0700"   # zone, then 00 (B9)
 STAMP   = 1_799_990_000
 
 

@@ -69,6 +69,25 @@ def test_the_timestamp_switch_flipped_while_the_dialog_was_open_stays_flipped(op
     assert plug.pluginPrefs["timestampEnabled"] is False
 
 
+def test_the_timestamp_switch_is_saved_at_once(opened):
+    """Heating review B9: the menu switch saves the prefs straight away, so it is not lost
+    when the plugin host stops without the flush at shutdown."""
+    from unittest.mock import MagicMock
+    plug, _snapshot = opened
+    plug.savePluginPrefs = MagicMock()
+    plug.menuToggleTimestamps()
+    plug.savePluginPrefs.assert_called_once_with()
+    assert plug.pluginPrefs["timestampEnabled"] is False
+
+
+def test_a_timestamp_switch_that_cannot_be_saved_still_flips(opened):
+    plug, _snapshot = opened
+    plug.savePluginPrefs = lambda: 1 / 0
+    plug.menuToggleTimestamps()
+    assert plug.timestamp_enabled is False
+    assert plug.pluginPrefs["timestampEnabled"] is False
+
+
 def test_a_dialog_that_hands_back_only_its_own_fields_loses_nothing(opened):
     plug, snapshot = opened
     plug.wd_cycle_day, plug.wd_cycles_today, plug.wd_last_cycle_ts = "2026-12-07", 2, 1765100000.0
