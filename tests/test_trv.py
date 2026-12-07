@@ -318,7 +318,9 @@ class TestDescribe:
 
     def test_unknown_says_it_is_too_soon_rather_than_reassuring(self):
         s = T.describe(self._sum(online=None), NOW)
-        assert "too soon since the restart" in s
+        # Not "since the restart": an outage stops the listening clock too (07-12-2026).
+        assert "has not been listening for long enough" in s
+        assert not s.startswith("The valve is answering")
 
     def test_no_battery_reading_says_so(self):
         assert "No battery reading yet" in T.describe(self._sum(battery=None), NOW)
@@ -771,6 +773,9 @@ class TestAZoneWhoseValveWasNeverHeard:
         plug._trv_published        = {}
         plug._trv_warned           = set()
         plug._trv_listening_since  = time.time() - listening_ago
+        # Silence counts only over time spent listening (07-12-2026, finding 14), so the
+        # plugin has been hearing the radio since then.
+        plug._listening.note(time.time() - listening_ago, True)
         return dev
 
     # -- the seam --------------------------------------------------------
@@ -784,7 +789,8 @@ class TestAZoneWhoseValveWasNeverHeard:
     def test_it_carries_every_key_the_writer_reads(self):
         got = set(T.unheard_summary(True))
         want = {"count", "addresses", "battery", "battery_low",
-                "last_seen", "oldest_seen", "online", "silent"}
+                "last_seen", "oldest_seen", "online", "silent",
+                "unjudged", "unjudged_seen"}
         assert got == want, f"shape differs from zone_summary: {got ^ want}"
 
     def test_it_claims_no_battery_reading(self):
@@ -803,7 +809,7 @@ class TestAZoneWhoseValveWasNeverHeard:
 
     def test_the_sentence_inside_the_grace_does_not_accuse(self):
         said = T.describe(T.unheard_summary(False), NOW)
-        assert "too soon" in said
+        assert "not been listening for long enough" in said
         assert "0 valve" not in said
 
     def test_the_sentence_is_plain_ascii(self):

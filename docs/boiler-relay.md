@@ -39,7 +39,7 @@ The controller sends the two demand figures about every twenty minutes, and they
 
 As well as announcing each switch, the relay repeats its state every ten minutes, whether the boiler is running or not. If it has not been heard for an hour, the plugin marks it **Silent**, sets the device's error state to **relay silent**, and says so once in the Event Log. Device Health Monitor and anything else that watches error states will see it. The error clears as soon as the relay is heard again.
 
-The hour only starts counting when the plugin starts, so a restart never makes a working relay look silent.
+The hour counts only time the plugin could really hear the radio, so neither a restart nor a spell with the gateway offline or the broker lost makes a working relay look silent.
 
 A silent relay usually means the gateway has stopped hearing it, rather than that the relay has failed. Check **Gateway Status** on any zone first.
 

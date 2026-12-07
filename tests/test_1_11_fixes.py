@@ -180,11 +180,13 @@ def test_a_message_arriving_ends_the_deaf_spell(plug):
 
 
 def test_the_gateway_rejoining_gives_it_a_fresh_window(plug):
+    # A rejoin restarts the listening window, but only a radio message ends the deaf
+    # spell (07-12-2026, finding 13): rejoining the broker proves nothing about the radio.
     now = _deaf_ready(plug)
     plug._check_gateway_deaf(now)
     plug._handle_info_message(f"RAMSES/GATEWAY/{GATEWAY}", "online",
                               ["RAMSES", "GATEWAY", GATEWAY])
-    assert plug.gateway_deaf is False
+    assert plug.gateway_deaf is True
     assert plug._rx_listen_since >= now
 
 
@@ -406,35 +408,40 @@ def test_a_setting_is_refused_while_the_controller_is_unheard(sending):
     plug.mqtt_client.publish.assert_not_called()
 
 
-def test_the_alert_names_the_controller_and_reads_as_prose(plug, monkeypatch):
+def test_the_alert_names_the_controller_and_reads_as_prose(plug, rp, monkeypatch):
     sent = []
     monkeypatch.setattr(plug, "_send_pushover",
                         lambda sender, tag, title, message, priority="0", kind="":
                         sent.append((title, message, priority, kind)))
+    # A plug that can be reached, so the alert can promise a restart (07-12-2026).
+    plug_dev = types.SimpleNamespace(enabled=True, errorState="", states={"deviceOnline": True})
+    monkeypatch.setattr(rp.indigo, "devices", {123: plug_dev}, raising=False)
     plug.gateway_deaf = True
     plug._deaf_reason = "controller"
+    plug.gateway_offline_since = time.time() - 300
     plug.wd_enabled, plug.wd_plug_id, plug.wd_offline_minutes = True, 123, 15
     plug._send_gateway_alert("offline")
     plug.gateway_deaf, plug._deaf_reason = False, ""
     plug._send_gateway_alert("restored")
     (t1, m1, p1, k1), (t2, m2, p2, k2) = sent
-    assert t1 == "Evohome controller not heard" and p1 == "1" and k1 == "offline"
-    assert "restarted in about 15 minutes" in m1
-    assert t2 == "Evohome controller heard again" and k2 == "restored"
+    assert t1 == rp.TITLE_CONTROLLER_LOST and p1 == "1" and k1 == "offline"
+    assert "restarted in about 10 minutes" in m1, "the restart is timed from the outage"
+    assert t2 == rp.TITLE_CONTROLLER_BACK and k2 == "restored"
     for text in (m1, m2):
         assert text.endswith(".") and text.isascii()
         assert "|" not in text and "=" not in text
     plug.gateway_deaf = False
     plug._send_gateway_alert("offline")
-    assert sent[-1][0] == "RAMSES Gateway Offline", "a plain outage keeps its own words"
+    assert sent[-1][0] == rp.TITLE_GATEWAY_LOST, "a plain outage keeps its own words"
 
 
 def test_the_watchdog_names_the_outage_it_is_acting_on(plug):
-    assert plug._outage_words()[0] == "Gateway offline"
+    assert plug._outage_phrase("20 minutes") == (
+        "The heating gateway has been offline for 20 minutes")
     plug.gateway_deaf = True
     plug._deaf_reason = "controller"
-    assert plug._outage_words() == ("Evohome controller not heard",
-                                    "Evohome controller still not heard")
+    assert plug._outage_phrase("20 minutes") == (
+        "The heating gateway has not heard the Evohome controller for 20 minutes")
 
 
 # --- 1.19.1: a setting sent while the first broker connection is being made ----------------

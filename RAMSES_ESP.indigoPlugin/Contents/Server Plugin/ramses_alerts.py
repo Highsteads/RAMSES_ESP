@@ -3,18 +3,23 @@
 # Filename:    ramses_alerts.py
 # Description: Keeps a Pushover alert that could not be sent and says when to try it again.
 #              Pure logic with no indigo import, so tests can drive it without a server.
-# Author:      CliveS & Claude Fable 5.2
-# Date:        17-11-2026 20:30
-# Version:     1.0
+# Author:      CliveS & Claude Fable 5.2, Claude Opus 5.5
+# Date:        17-11-2026 20:30, revised 07-12-2026
+# Version:     1.1
 #
 # Why it exists (measured 17-11-2026): the router was swapped, the internet was down for some
 # minutes, and the "gateway offline" alert was tried once, failed and was lost. The plugin
 # logged "unable to convert python exception", which is what Indigo raises in the caller when
 # another plugin's action raises.
 #
-# One message is kept per sender ("gateway", "watchdog"). A newer message from the same sender
-# replaces an older one still waiting. A waiting message is tried again no more often than
-# RETRY_SECONDS and is dropped GIVE_UP_SECONDS after it was raised, so the retrying always ends.
+# One message is kept per sender ("gateway", "watchdog", "watchdog-help", "broker",
+# "tempfeed"). A newer message from the same sender replaces an older one still waiting. A
+# waiting message is tried again no more often than RETRY_SECONDS and is dropped
+# GIVE_UP_SECONDS after it was raised, so the retrying always ends.
+#
+# 1.1 (07-12-2026): "delivered" means handed to the Pushover plugin, which is all this plugin
+# can see, so the log says that and no more. The words helpers below turn numbers into the
+# words a person says, for the Pushover texts.
 
 from datetime import datetime
 
@@ -57,6 +62,58 @@ def _minutes_words(seconds):
     return "1 minute" if minutes == 1 else f"{minutes} minutes"
 
 
+_SMALL_NUMBERS = ("no", "one", "two", "three", "four", "five", "six", "seven", "eight",
+                  "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen",
+                  "sixteen", "seventeen", "eighteen", "nineteen", "twenty")
+
+_ORDINALS = ("", "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth",
+             "ninth", "tenth", "eleventh", "twelfth", "thirteenth", "fourteenth", "fifteenth",
+             "sixteenth", "seventeenth", "eighteenth", "nineteenth", "twentieth")
+
+
+def count_words(n):
+    """A count as a person writes it: "no", "one" ... "twenty", then figures."""
+    n = int(n)
+    return _SMALL_NUMBERS[n] if 0 <= n < len(_SMALL_NUMBERS) else str(n)
+
+
+def ordinal_words(n):
+    """First, second ... twentieth, then 21st, 22nd, 23rd, 24th."""
+    n = int(n)
+    if 0 < n < len(_ORDINALS):
+        return _ORDINALS[n]
+    if 10 <= n % 100 <= 20:
+        suffix = "th"
+    else:
+        suffix = {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return f"{n}{suffix}"
+
+
+def _unit(n, one, many):
+    return one if n == 1 else f"{n} {many}"
+
+
+def duration_words(seconds):
+    """How long something lasted, as a person says it.
+
+    Minutes under an hour, hours and minutes under six hours, whole hours under two days,
+    then whole days: "a minute", "an hour and 5 minutes", "7 hours", "3 days". Rounded
+    to the nearest, halves up, and never less than a minute.
+    """
+    seconds = max(0.0, float(seconds or 0.0))
+    minutes = max(1, int(seconds / 60.0 + 0.5))
+    if minutes < 60:
+        return _unit(minutes, "a minute", "minutes")
+    if minutes < 6 * 60:
+        hours, rest = divmod(minutes, 60)
+        words = _unit(hours, "an hour", "hours")
+        return words if rest == 0 else f"{words} and {_unit(rest, 'a minute', 'minutes')}"
+    hours = int(seconds / 3600.0 + 0.5)
+    if hours < 48:
+        return _unit(hours, "an hour", "hours")
+    return _unit(int(seconds / 86400.0 + 0.5), "a day", "days")
+
+
 class AlertOutbox:
     """The alerts still waiting to be sent, one per sender.
 
@@ -82,8 +139,8 @@ class AlertOutbox:
         if kind == KIND_RESTORED:
             lost_at = self.lost_offline.pop(sender, None)
             if lost_at is not None:
-                body = (f"{body}. The alert that it had gone offline, raised at "
-                        f"{clock_words(lost_at)}, could not be sent")
+                body = (f"{body.rstrip().rstrip('.')}. The earlier alert about this, raised at "
+                        f"{clock_words(lost_at)}, could not be sent.")
         else:
             self.lost_offline.pop(sender, None)
         message = {
@@ -106,7 +163,9 @@ class AlertOutbox:
         """Note the outcome of a send. Returns one (level, text) log line, or None.
 
         Only the first failure and the final delivery are worth a line; the failed tries in
-        between return None so the log is not filled with them.
+        between return None so the log is not filled with them. "Delivered" means the
+        Pushover plugin took the alert without saying it failed. Whether Pushover's own
+        servers accepted it is the Pushover plugin's business, so the line says no more.
         """
         message = self.pending.get(sender)
         if message is None:
@@ -114,9 +173,10 @@ class AlertOutbox:
         if delivered:
             del self.pending[sender]
             if message["failures"] == 0:
-                return ("info", f"Pushover sent: {message['title']}")
+                return ("info", f"Alert handed to the Pushover plugin: {message['title']}")
             waited = _minutes_words(now - message["raised"])
-            return ("info", f"Pushover sent after {waited} of trying: {message['title']}")
+            return ("info", f"Alert handed to the Pushover plugin after {waited} of trying: "
+                            f"{message['title']}")
         message["last_try"]  = now
         message["failures"] += 1
         if message["failures"] > 1:

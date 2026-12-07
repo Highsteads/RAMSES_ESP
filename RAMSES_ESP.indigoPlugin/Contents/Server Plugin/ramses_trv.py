@@ -3,9 +3,9 @@
 # Filename:    ramses_trv.py
 # Description: Per-valve liveness and battery, decoded from the RAMSES-II packets the
 #              TRVs broadcast about themselves. No Indigo import — this is the test seam.
-# Author:      CliveS & Claude Opus 5
-# Date:        13-09-2026
-# Version:     1.1
+# Author:      CliveS & Claude Opus 5, Claude Opus 5.5
+# Date:        13-09-2026, revised 07-12-2026
+# Version:     1.2
 #
 # WHY THIS EXISTS. A zone device's `online` and `lastSeen` describe the GATEWAY's MQTT
 # link and the CONTROLLER's periodic broadcast — the controller keeps announcing a zone
@@ -185,7 +185,7 @@ class TrvRegistry:
     def addresses(self):
         return sorted(self._trv)
 
-    def zone_summary(self, zone, now, stale_secs, listening_since=0.0):
+    def zone_summary(self, zone, now, stale_secs, listening_since=0.0, listened=None):
         """What to publish for one zone, or None when nothing is known about it.
 
         None means exactly that — no valve for this zone has ever been heard — and the
@@ -200,7 +200,19 @@ class TrvRegistry:
         valve is judged silent only once it has been heard SINCE we started listening,
         or once we have been listening longer than the threshold itself. Until then its
         liveness is unknown, which is the truth.
+
+        `listened(since, now)` says how many seconds of that stretch were really spent
+        listening (1.2, 07-12-2026). The plugin passes its listening clock, so a gateway,
+        broker or radio outage does not count as the valve's silence. Without it the wall
+        clock is used, which is how this behaved before.
+
+        The valves that cannot be judged yet are returned as "unjudged", with the oldest
+        time one of them was heard as "unjudged_seen", so the sentence can name them
+        rather than call them answering.
         """
+        if listened is None:
+            def listened(since, until):
+                return max(0.0, until - since)
         valves = {a: r for a, r in self._trv.items() if r["zone"] == zone}
         if not valves:
             return None
@@ -209,18 +221,18 @@ class TrvRegistry:
         pcts  = [r["battery_pct"] for r in valves.values() if r["battery_pct"] is not None]
         lows  = [r["battery_low"] for r in valves.values() if r["battery_low"] is not None]
 
-        listened_long_enough = (now - listening_since) > stale_secs
         silent, unjudgeable = [], []
         for addr, rec in sorted(valves.items()):
             last = rec["last_seen"]
             if last and now - last <= stale_secs:
                 continue                      # heard recently: fine
-            if last and last >= listening_since:
-                silent.append(addr)           # heard since we started, then stopped
-            elif listened_long_enough:
-                silent.append(addr)           # we have listened long enough to be sure
+            # Silent only once we have LISTENED for longer than the limit since the later
+            # of its last packet and our start. Before that it cannot be judged.
+            if listened(max(last or 0.0, listening_since), now) > stale_secs:
+                silent.append(addr)
             else:
-                unjudgeable.append(addr)      # too soon after a restart to say
+                unjudgeable.append(addr)      # too little listening to say
+        unjudged_seen = [valves[a]["last_seen"] for a in unjudgeable if valves[a]["last_seen"]]
 
         if not seen:
             online = None
@@ -240,6 +252,8 @@ class TrvRegistry:
             "oldest_seen": min(seen) if seen else None,
             "online":     online,
             "silent":     ", ".join(silent),
+            "unjudged":   ", ".join(unjudgeable),
+            "unjudged_seen": min(unjudged_seen) if unjudged_seen else None,
         }
 
     # -- persistence -------------------------------------------------------
@@ -314,6 +328,8 @@ def unheard_summary(listened_long_enough):
         "oldest_seen": None,
         "online":      False if listened_long_enough else None,
         "silent":      "",
+        "unjudged":    "",
+        "unjudged_seen": None,
     }
 
 
@@ -334,8 +350,9 @@ def describe(summary, now):
         if summary["online"] is False:
             return ("Nothing has ever been heard from this zone's valve. It has either "
                     "lost power, gone out of range, or is set to a different zone.")
-        return ("Nothing heard from this zone's valve yet, and it is too soon since the "
-                "restart to say whether that is a fault.")
+        # Not "since the restart": an outage stops the listening clock too (1.2).
+        return ("Nothing heard from this zone's valve yet, and the plugin has not been "
+                "listening for long enough to say whether that is a fault.")
 
     n = summary["count"]
     what = "The valve" if n == 1 else ("Both valves" if n == 2 else f"All {n} valves")
@@ -348,7 +365,23 @@ def describe(summary, now):
         if "," in names:
             head = f"{names} have not been heard for {age}."
     elif summary["online"] is None:
-        head = f"{what} {verb} answering, though it is too soon since the restart to be sure."
+        unjudged = summary.get("unjudged") or ""
+        if unjudged:
+            # Never "answering": a valve last heard days before a restart may well be dead.
+            seen_at = summary.get("unjudged_seen")
+            age = _hours_words(now - seen_at) if seen_at else "some time"
+            several = "," in unjudged
+            head = (f"{unjudged} {'have' if several else 'has'} not been heard for {age}, "
+                    f"but the plugin has not been listening for long enough to say whether "
+                    f"that is a fault.")
+            others = n - (unjudged.count(",") + 1)
+            if others == 1:
+                head += " The other valve is answering."
+            elif others > 1:
+                head += " The other valves are answering."
+        else:
+            head = (f"The plugin has not been listening for long enough to say whether "
+                    f"{what.lower()} {verb} answering.")
     else:
         head = f"{what} {verb} answering."
 

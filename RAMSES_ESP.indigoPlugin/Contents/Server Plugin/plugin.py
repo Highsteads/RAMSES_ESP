@@ -6,8 +6,8 @@
 #              the gateway ID and Evohome zone thermostats from the RAMSES-II radio
 #              message stream, and creates/updates Indigo custom devices for each zone.
 # Author:      CliveS & Claude Opus 5, Claude Opus 5.5, Claude Fable 5.2
-# Date:        03-12-2026 07:48
-# Version:     1.19.3
+# Date:        07-12-2026 UK
+# Version:     1.19.4
 #
 # Release history: docs/changelog.md in the repository.
 
@@ -27,6 +27,7 @@ import queue
 import re
 import threading
 import time
+import uuid
 from datetime import datetime, timedelta
 
 import os as _os
@@ -104,7 +105,16 @@ from ramses_relay import (          # noqa: E402
 )
 from ramses_relay import describe as describe_relay   # noqa: E402
 import ramses_timetable as timetable                  # noqa: E402
-from ramses_alerts import AlertOutbox                 # noqa: E402
+from ramses_alerts import (          # noqa: E402
+    KIND_OFFLINE,
+    KIND_RESTORED,
+    AlertOutbox,
+    count_words,
+    duration_words,
+    ordinal_words,
+)
+# How long the plugin has really been able to hear the radio (heating deep review, 07-12-2026).
+from ramses_listening import ListeningClock   # noqa: E402
 
 # ==============================================================================
 # CONSTANTS
@@ -125,8 +135,15 @@ TIMETABLE_RETRY_SECONDS = 3600         # after a failed read, try again this muc
 TIMETABLE_TRIES_A_DAY  = 3             # then wait until tomorrow
 
 MQTT_KEEPALIVE         = 60            # seconds for MQTT keepalive ping
-MQTT_RECONNECT_DELAY   = 60            # seconds between reconnect attempts
+MQTT_RECONNECT_DELAY   = 60            # longest wait between paho's own reconnect attempts
 GATEWAY_OFFLINE_DELAY  = 300           # seconds to wait before sending offline Pushover alert
+# paho reconnects by itself (07-12-2026): the main loop no longer tears the client down and
+# sleeps a minute each time the link drops. A client that has still not got back after this
+# long is replaced, in case paho itself has stopped trying.
+MQTT_REBUILD_SECONDS   = 600
+# The plugin's own link to the broker is down this long before one Pushover says so. Every
+# setting EvoHomeControl sends is refused while it is down, so it is worth a message.
+BROKER_ALERT_SECONDS   = 300
 
 RAMSES_ROOT            = "RAMSES/GATEWAY"
 # Discovery: the firmware publishes RAMSES/GATEWAY/<gw_id> = "online" (retained) as the
@@ -264,6 +281,34 @@ CONTROLLER_SILENT_SECONDS = 900
 MQTT_START_GRACE_SECONDS  = 6.0
 DEAF_RADIO             = "radio"        # the gateway passes on nothing at all
 DEAF_CONTROLLER        = "controller"   # it passes on other devices, never our controller
+# The controller's room temperatures (30C9) can stop while it is still heard sending other
+# messages. On 17-10-2026 they stopped for an hour and nothing said so. They arrive about every
+# 3 minutes (measured 28-09-2026), so 20 minutes is six missed in a row. This is not a gateway
+# outage: nothing is refused and nothing is restarted for it, it is only said.
+TEMP_FEED_SILENT_SECONDS = 1200
+
+# Pushover is handed each alert on a thread of its own (07-12-2026): the Pushover plugin's
+# send has no time limit, and a slow one stalled the whole main loop. The main loop waits this
+# long for an answer, then carries on and collects the answer on a later pass.
+PUSHOVER_PLUGIN_ID     = "io.thechad.indigoplugin.pushover"
+PUSHOVER_WAIT_SECONDS  = 10.0
+PUSHOVER_ABANDON_SECONDS = 300          # a send with no answer by then is counted as failed
+PUSHOVER_STUCK_MAX     = 3              # sends still hanging before no more are started
+
+# Pushover titles. Plain words that carry the news at a glance (07-12-2026).
+TITLE_GATEWAY_LOST     = "The heating gateway is offline"
+TITLE_GATEWAY_DEAF     = "The heating gateway is hearing nothing"
+TITLE_GATEWAY_BACK     = "The heating gateway is back"
+TITLE_CONTROLLER_LOST  = "Evohome controller not heard"
+TITLE_CONTROLLER_BACK  = "Evohome controller heard again"
+TITLE_RESTARTED        = "The heating gateway was restarted"
+TITLE_GIVING_UP        = "The heating gateway needs looking at"
+TITLE_CANNOT_RESTART   = "The heating gateway could not be restarted"
+TITLE_NEEDS_HELP       = "The heating gateway may have no power"
+TITLE_BROKER_LOST      = "The heating plugin has lost its MQTT broker"
+TITLE_BROKER_BACK      = "The heating plugin has its MQTT broker back"
+TITLE_TEMPS_LOST       = "Room temperatures have stopped arriving"
+TITLE_TEMPS_BACK       = "Room temperatures are arriving again"
 
 # A setpoint is shown only once the controller reports it back. Until then it is resent
 # every SETPOINT_RESEND_SECONDS, SETPOINT_MAX_SENDS times in all; a command still not
@@ -380,6 +425,13 @@ class Plugin(indigo.PluginBase):
         self._deaf_reason          = ""     # guarded by pending_lock
         self._last_ctl_rx_time     = 0.0
         self._alerted_reason       = ""     # main thread only
+        self._alerted_since        = None   # when the outage the last alert described began
+        # The controller's room temperatures (30C9), watched apart from the controller being
+        # heard at all: when the last one arrived, when a "stopped" alert went out (None if
+        # none) and when the quiet spell it described began.
+        self._last_ctl_temp_time   = 0.0
+        self._temp_feed_alerted    = None   # main thread only
+        self._temp_feed_quiet_since = 0.0   # main thread only
 
         # Setpoints sent but not yet reported back by the controller.
         # {zone_idx: {"sp": float, "first": ts, "last": ts, "sends": int}}; pending_lock.
@@ -420,6 +472,10 @@ class Plugin(indigo.PluginBase):
         self.pending_gateway_alert = None   # "restored" alert — drained by runConcurrentThread
         # Pushover alerts that could not be sent, kept to try again (main thread only).
         self.alert_outbox          = AlertOutbox()
+        # A send still under way on its own thread, and the threads of sends that never
+        # answered (main thread only). See _pushover_try.
+        self._pushover_job         = None
+        self._pushover_stuck       = []
 
         # Power-cycle watchdog state (prefs loaded in _read_prefs; main thread only).
         # The off/on cycle runs inside a SINGLE main-loop tick (see _power_cycle_plug) with a
@@ -439,6 +495,7 @@ class Plugin(indigo.PluginBase):
         # eat the daily cap (19-Sep-2026).
         self.wd_no_cycle_streak  = 0     # consecutive attempts that did not cycle the plug
         self.wd_no_cycle_alerted = False # one "could not cycle" Pushover per outage
+        self._wd_power_lost      = False # the last cycle left the plug off (main thread only)
 
         # Known zone -> Indigo device ID mapping (rebuilt from existing devs at startup)
         self.zone_devices       = {}                 # {zone_idx(int): indigo_dev_id(int)}
@@ -453,6 +510,20 @@ class Plugin(indigo.PluginBase):
         # Timestamp of last _mqtt_connect() call; prevents the main-loop health check
         # from triggering a reconnect before paho's async on_connect has had time to fire.
         self._last_connect_time = 0.0
+        # Saving Configure with new broker settings asks the main loop to reconnect, so the
+        # connecting never happens on Indigo's dialog thread (07-12-2026).
+        self._reconnect_requested = False
+        # When the plugin's own link to the broker went down (None while it is up), and
+        # whether the one Pushover about it has gone out (main thread only).
+        self._mqtt_down_since   = None
+        self._broker_alerted    = False
+        # Things about the broker link already said once in this spell ("start", "refused",
+        # "dropped", "unreachable", "rebuild"). Cleared when the link comes back.
+        self._link_said         = set()
+        # Refusals already said once in this spell ("mqtt", "nogateway").
+        self._refusals_said     = set()
+        # Faults in a main-loop stage already warned about: {stage: text}.
+        self._pass_errors       = {}
 
         # Per-valve liveness + battery. Written from the MQTT callback thread and read
         # from the main thread, hence its own lock — a separate one from pending_lock so
@@ -465,8 +536,16 @@ class Plugin(indigo.PluginBase):
         # worker and swallows its own exceptions at DEBUG, so an attribute missing on an
         # early pass would take valve tracking out silently.
         self.trv_expect_every_zone = True
-        # Last summary WRITTEN per zone, so an unchanged one costs no Indigo call.
+        # Last summary WRITTEN per zone, with the words written for it, so an unchanged one
+        # costs no Indigo call: {zone: (summary, words)}.
         self._trv_published  = {}
+        # Zones that have had valve states written, so a zone whose valves are forgotten is
+        # put back to "unknown"; and the last write fault said per zone.
+        self._trv_zones_written = set()
+        self._trv_write_failed  = {}
+        # The spells the plugin was able to hear the radio. A valve or the relay is called
+        # silent only over time spent listening, never across an outage (07-12-2026).
+        self._listening       = ListeningClock()
         self._trv_state_dirty = False
         self._trv_warned      = set()   # zones already warned about, so silence is said once
         self._trv_saved_at    = 0.0
@@ -506,9 +585,17 @@ class Plugin(indigo.PluginBase):
         # One summary line at the end of startup; the detail goes to DEBUG (house rule:
         # Indigo's own "Started plugin" line plus at most one of ours).
         if not PAHO_AVAILABLE:
+            # Indigo installs paho-mqtt from the bundle's requirements.txt the first time the
+            # plugin starts, into Contents/Packages. When that install did not finish (most
+            # often no internet at the time), say how to make Indigo try again.
+            sentinel = (f"{_sys.version_info.major}.{_sys.version_info.minor}"
+                        f"-pip-install-log-success.txt")
             self.logger.error(
-                "paho-mqtt library not found in Contents/Packages/ - plugin cannot run. "
-                "Check that the paho/ directory was copied correctly."
+                "The paho-mqtt library is missing, so the plugin cannot run. Indigo installs it "
+                "from the plugin's requirements.txt the first time the plugin starts, and that "
+                "install did not complete (most often because there was no internet at the "
+                "time). Reload the plugin with the internet up. If it is still missing, delete "
+                f"Contents/Packages/{sentinel} inside the plugin bundle and reload again."
             )
             return
 
@@ -596,6 +683,12 @@ class Plugin(indigo.PluginBase):
         is always re-raised so the plugin still shuts down cleanly.
         """
         try:
+            if not PAHO_AVAILABLE:
+                # startup() has said why once. Nothing can run without paho, so wait quietly
+                # for a reload rather than failing every pass.
+                while True:
+                    self.sleep(60)
+
             # Give startup() a moment to complete before connecting
             self.sleep(2)
             self._mqtt_connect()
@@ -635,9 +728,20 @@ class Plugin(indigo.PluginBase):
         if new_ctrl_id:
             self._persist_controller_id(new_ctrl_id)
 
+        now = time.time()
+
+        # The plugin's own link to the broker. paho reconnects by itself; this only says so
+        # when it stays down, acts on a Configure save, and replaces a client that never
+        # gets back (07-12-2026). It never sleeps, so the rest of the pass always runs.
+        self._mqtt_watch(now)
+
         # A gateway that is connected but passing on nothing counts as offline, so the
         # alert and the power-cycle watchdog below act on it too.
-        self._check_gateway_deaf(time.time())
+        self._check_gateway_deaf(now)
+
+        # Whether the radio can be heard at all, so valve and relay silence is measured
+        # only over time spent listening.
+        self._note_listening(now)
 
         # Evohome timetables: publish a finished read, then start one if it is due.
         try:
@@ -650,17 +754,23 @@ class Plugin(indigo.PluginBase):
         if gateway_alert:
             self._send_gateway_alert(gateway_alert)
 
-        # Send delayed "offline" alert once GATEWAY_OFFLINE_DELAY has elapsed
+        # Send the delayed "offline" alert once GATEWAY_OFFLINE_DELAY has passed. The latch
+        # is set in the same locked step that decides to send (07-12-2026): set after the
+        # send, it could stick on when the gateway came back during the send, and then the
+        # next outage was never alerted.
         with self.pending_lock:
-            offline_since      = self.gateway_offline_since
-            alert_already_sent = self.gateway_alert_sent
-        if offline_since is not None and not alert_already_sent:
-            if time.time() - offline_since >= GATEWAY_OFFLINE_DELAY:
-                self._send_gateway_alert("offline")
-                with self.pending_lock:
-                    self.gateway_alert_sent = True
+            offline_since = self.gateway_offline_since
+            due = (offline_since is not None and not self.gateway_alert_sent
+                   and time.time() - offline_since >= GATEWAY_OFFLINE_DELAY)
+            if due:
+                self.gateway_alert_sent = True
+        if due:
+            self._send_gateway_alert("offline")
 
-        # Power-cycle watchdog — recover a gateway that stays offline
+        # Power-cycle watchdog - recover a gateway that stays offline. Read again, as the
+        # gateway may have come back while the alert was being sent.
+        with self.pending_lock:
+            offline_since = self.gateway_offline_since
         self._watchdog_tick(offline_since)
 
         # Try again any Pushover alert that could not be sent (no internet, say).
@@ -670,8 +780,9 @@ class Plugin(indigo.PluginBase):
         # that has not moved writes nothing.
         try:
             self._publish_gateway_status()
+            self._pass_ok("gateway status")
         except Exception as exc:
-            self.logger.debug(f"Gateway status pass failed: {exc}")
+            self._pass_failed("gateway status", "Gateway status update failed", exc)
 
         # Per-valve liveness + battery. Cheap: a summary that has not moved writes nothing.
         try:
@@ -679,8 +790,9 @@ class Plugin(indigo.PluginBase):
             if self._trv_state_dirty and time.time() - self._trv_saved_at > TRV_SAVE_INTERVAL:
                 self._save_trv_state()
                 self._trv_saved_at = time.time()
+            self._pass_ok("valves")
         except Exception as exc:
-            self.logger.debug(f"Valve tracking pass failed: {exc}")
+            self._pass_failed("valves", "Valve tracking update failed", exc)
 
         # The boiler relay. Cheap: states that have not moved write nothing.
         try:
@@ -701,19 +813,20 @@ class Plugin(indigo.PluginBase):
 
         for zone_idx, data in updates.items():
             try:
-                # Offline flag is set by _on_disconnect and takes priority.
+                # Apply setpoint/mode BEFORE temp so a same-tick temperature update's
+                # hvacHeaterIsOn calc sees the new setpoint (no one-tick-stale indicator).
+                # A 2349 (mode) carries the setpoint; a 2309 is setpoint-only - never both.
+                if "mode" in data:
+                    self._apply_mode_update(zone_idx, data)
+                elif "setpoint" in data:
+                    self._apply_setpoint_update(zone_idx, data)
+                if "temp" in data:
+                    self._apply_temp_update(zone_idx, data)
+                # The broker link dropped after these readings were heard (07-12-2026): they
+                # are still true, so they are applied first and the zone is then marked
+                # offline. A reading heard after the drop removes the flag (_fresh_pending).
                 if data.get("offline"):
                     self._apply_offline_update(zone_idx)
-                else:
-                    # Apply setpoint/mode BEFORE temp so a same-tick temperature update's
-                    # hvacHeaterIsOn calc sees the new setpoint (no one-tick-stale indicator).
-                    # A 2349 (mode) carries the setpoint; a 2309 is setpoint-only — never both.
-                    if "mode" in data:
-                        self._apply_mode_update(zone_idx, data)
-                    elif "setpoint" in data:
-                        self._apply_setpoint_update(zone_idx, data)
-                    if "temp" in data:
-                        self._apply_temp_update(zone_idx, data)
             except Exception as exc:
                 self.logger.error(f"Error applying update for Zone {zone_idx}: {exc}")
 
@@ -731,22 +844,36 @@ class Plugin(indigo.PluginBase):
             if self._request_zone_names():
                 self._zone_names_requested = True
 
-        # --- Reconnect if MQTT dropped ---
-        # Guard: allow at least MQTT_RECONNECT_DELAY seconds since the last
-        # connect attempt before trying again.  This prevents the health check
-        # from tearing down a brand-new paho connection before on_connect fires
-        # (paho's async TCP handshake can take a second or two on a LAN).
-        if not self.mqtt_connected:
-            secs_since_connect = time.time() - self._last_connect_time
-            if secs_since_connect >= MQTT_RECONNECT_DELAY:
-                self.logger.warning("MQTT not connected - attempting reconnect...")
-                self._mqtt_connect()
-                self.sleep(MQTT_RECONNECT_DELAY)
-            else:
-                # Still within the connect grace period - just keep polling
-                self.sleep(MAIN_LOOP_SLEEP)
-        else:
-            self.sleep(MAIN_LOOP_SLEEP)
+        self.sleep(MAIN_LOOP_SLEEP)
+
+    def _pass_failed(self, stage, what, exc):
+        """A main-loop stage failed: warn once per distinct fault, then keep it to DEBUG.
+
+        These used to be DEBUG only, so a stage that failed on every pass (and with it the
+        gateway status or valve states) went unnoticed (07-12-2026)."""
+        text = f"{what}: {exc}"
+        if self._pass_errors.get(stage) == text:
+            self.logger.debug(text)
+            return
+        self._pass_errors[stage] = text
+        self.logger.warning(text)
+
+    def _pass_ok(self, stage):
+        """A stage ran cleanly, so its next fault is news again."""
+        self._pass_errors.pop(stage, None)
+
+    def _listening_now(self):
+        """True while the radio can really be heard: connected to the broker, subscribed to
+        the gateway's radio, the gateway online and not deaf for any reason."""
+        with self.pending_lock:
+            online = self.gateway_online
+            deaf   = self.gateway_deaf
+        return bool(self.mqtt_connected and self.gateway_subscribed
+                    and online is True and not deaf)
+
+    def _note_listening(self, now):
+        """Note on the listening clock whether the radio can be heard. Every pass."""
+        self._listening.note(now, self._listening_now())
 
     # --------------------------------------------------------------------------
     # Plugin Prefs
@@ -818,31 +945,59 @@ class Plugin(indigo.PluginBase):
         if user_cancelled:
             return
 
-        old_host = self.broker_host
-        old_port = self.broker_port
-        old_gw   = self.gateway_id
+        old_broker = (self.broker_host, self.broker_port,
+                      self.broker_username, self.broker_password)
+        old_gw     = self.gateway_id
 
         self._read_prefs()
 
-        broker_changed  = (self.broker_host != old_host or self.broker_port != old_port)
-        gateway_cleared = (not self.gateway_id and old_gw)
-        gateway_changed = (self.gateway_id and old_gw and self.gateway_id != old_gw)
+        # A new user name or password counts too (finding 135): before 07-12-2026 only the
+        # host and port did, so new credentials waited for a restart.
+        broker_changed = (self.broker_host, self.broker_port,
+                          self.broker_username, self.broker_password) != old_broker
 
         if broker_changed:
+            # This runs on Indigo's dialog thread. The main loop does the reconnecting on its
+            # next pass, so a client is only ever made from one thread.
             self.logger.info("Broker settings changed - reconnecting MQTT")
-            self._mqtt_disconnect()
-            self._mqtt_connect()
+            self._reconnect_requested = True
 
-        if gateway_cleared:
+        if self.gateway_id != old_gw:
+            self._switch_gateway(old_gw, resubscribe=not broker_changed)
+
+    def _switch_gateway(self, old_gw, resubscribe=True):
+        """The gateway ID was cleared or changed in Configure (07-12-2026, finding 63).
+
+        What was known about the old gateway is forgotten, its radio stream is dropped,
+        and the presence topics are subscribed again so the broker resends the retained
+        presence at once. Before this, clearing the ID left the plugin waiting for a
+        presence message that never came, and every setting was refused until a restart.
+        With a broker change as well, the new client does the subscribing when it connects.
+        """
+        with self.pending_lock:
+            self.gateway_online        = None
+            self.gateway_deaf          = False
+            self._deaf_reason          = ""
+            self.gateway_offline_since = None
+            self.gateway_alert_sent    = False
+            self.pending_gateway_alert = None
+        self.gateway_subscribed = False
+        if resubscribe and self.mqtt_connected:
+            try:
+                with self.mqtt_lock:
+                    client = self.mqtt_client
+                    if client is not None:
+                        if old_gw:
+                            client.unsubscribe(f"{RAMSES_ROOT}/{old_gw}/rx")
+                        client.subscribe(TOPIC_INFO_WILDCARD, qos=0)
+            except Exception as exc:
+                self.logger.warning(f"Could not drop the old gateway's messages: {exc}")
+            if self.gateway_id:
+                self._resubscribe_to_gateway()
+        if self.gateway_id:
+            self.logger.info(f"Gateway ID changed {old_gw or '(none)'} -> {self.gateway_id}")
+        else:
             self.logger.info("Gateway ID cleared - will re-discover on next MQTT message")
-            self.gateway_subscribed = False
-        elif gateway_changed and not broker_changed:
-            # Gateway ID was manually edited to a different value. The broker is unchanged
-            # (so _mqtt_connect was not called above to do it for us), so drop the stale rx
-            # subscription flag and resubscribe to the NEW gateway's rx topic directly.
-            self.logger.info(f"Gateway ID changed {old_gw} -> {self.gateway_id} - resubscribing")
-            self.gateway_subscribed = False
-            self._resubscribe_to_gateway()
 
     # --------------------------------------------------------------------------
     # Device Lifecycle
@@ -1083,15 +1238,20 @@ class Plugin(indigo.PluginBase):
                 self.logger.debug(f"Cannot {action_str} setpoint for '{dev.name}' - {why}")
             return False, why
         self._setpoint_refused.clear()
+        # These two refusals are said once per spell, as a warning (07-12-2026, findings 109
+        # and 121). EvoHomeControl sends a setting for every room each cycle, so an ERROR on
+        # every call filled the log while the broker was away.
         if not self._wait_for_first_connect():
-            self.logger.error(
-                f"Cannot {action_str} setpoint for '{dev.name}' - MQTT not connected"
-            )
+            self._say_refusal(
+                "mqtt",
+                f"Cannot {action_str} setpoint for '{dev.name}' - the plugin is not connected "
+                f"to its MQTT broker")
             return False, "MQTT is not connected"
         if not self.gateway_id:
-            self.logger.error(
-                f"Cannot {action_str} setpoint for '{dev.name}' - gateway not discovered yet"
-            )
+            self._say_refusal(
+                "nogateway",
+                f"Cannot {action_str} setpoint for '{dev.name}' - the gateway has not been "
+                f"found yet")
             return False, "the gateway has not been found yet"
 
         setpoint_c = round(max(SETPOINT_MIN_C, min(float(setpoint_c), SETPOINT_MAX_C)), 2)
@@ -1099,6 +1259,7 @@ class Plugin(indigo.PluginBase):
         accepted = self._queue_setpoint(zone_idx, setpoint_c, until)
         if not accepted:
             return False, "the command could not be queued for the gateway"
+        self._refusals_said.clear()
 
         # Debug only: the EvoHome script already logs the room action at INFO level.
         # Suppress at INFO to keep the Indigo event log clean during normal operation.
@@ -1106,6 +1267,14 @@ class Plugin(indigo.PluginBase):
             f"'{dev.name}' (Zone {zone_idx}) setpoint {action_str} -> {setpoint_c:.1f} degC"
         )
         return True, ""
+
+    def _say_refusal(self, kind, text):
+        """A refused setting: a WARNING the first time in a spell, DEBUG after that."""
+        if kind in self._refusals_said:
+            self.logger.debug(text)
+            return
+        self._refusals_said.add(kind)
+        self.logger.warning(text)
 
     # --------------------------------------------------------------------------
     # Custom Actions (defined in Actions.xml)
@@ -1429,11 +1598,81 @@ class Plugin(indigo.PluginBase):
     # MQTT Client Management
     # --------------------------------------------------------------------------
 
+    def _mqtt_watch(self, now):
+        """Look after the plugin's own link to the broker, once a pass. Main thread only.
+
+        paho reconnects by itself (reconnect_delay_set in _mqtt_connect), so a dropped link
+        is left to it. Until 07-12-2026 the main loop tore the client down and slept a whole
+        minute each time, so nothing else ran (07-12-2026, finding 10). This acts on a
+        Configure save, makes a client when there is none, replaces one that has not got
+        back for MQTT_REBUILD_SECONDS, and sends one Pushover when the link stays down for
+        BROKER_ALERT_SECONDS and one when it is back. It never sleeps."""
+        if self._reconnect_requested:
+            # Asked for by closedPrefsConfigUi, which runs on Indigo's dialog thread.
+            self._reconnect_requested = False
+            self._mqtt_disconnect()
+            self._last_connect_time = now
+            self._mqtt_connect()
+            return
+
+        if self.mqtt_connected:
+            if self._mqtt_down_since is not None and self._broker_alerted:
+                gone = duration_words(now - self._mqtt_down_since)
+                self.logger.info(f"The MQTT broker is reachable again after {gone}")
+                self._send_pushover(
+                    "broker", "Broker", TITLE_BROKER_BACK,
+                    f"The heating plugin is connected to its MQTT broker again after {gone}, "
+                    f"so radiator changes can reach Evohome as normal.",
+                    "0", kind=KIND_RESTORED)
+            self._mqtt_down_since = None
+            self._broker_alerted  = False
+            return
+
+        if self._mqtt_down_since is None:
+            self._mqtt_down_since = now
+        down_for = now - self._mqtt_down_since
+        # With no broker set up at all, the start-up error has said so already. There is no
+        # broker to have lost, so no alert.
+        if (down_for >= BROKER_ALERT_SECONDS and not self._broker_alerted
+                and self.broker_host):
+            self._broker_alerted = True
+            gone = duration_words(down_for)
+            self.logger.warning(
+                f"The plugin has not been able to reach its MQTT broker at "
+                f"{self.broker_host}:{self.broker_port} for {gone}. Settings sent to the "
+                f"radiators are refused until it is back")
+            self._send_pushover(
+                "broker", "Broker", TITLE_BROKER_LOST,
+                f"The heating plugin has not been able to reach its MQTT broker for {gone}, "
+                f"so no radiator changes can reach Evohome until it is back.",
+                "1", kind=KIND_OFFLINE)
+
+        with self.mqtt_lock:
+            client = self.mqtt_client
+        if client is None:
+            # No client at all: the first connection failed before paho could take over.
+            if now - self._last_connect_time >= MQTT_RECONNECT_DELAY:
+                self._mqtt_connect()
+            return
+        if (down_for >= MQTT_REBUILD_SECONDS
+                and now - self._last_connect_time >= MQTT_REBUILD_SECONDS):
+            line = (f"The MQTT link has been down for {duration_words(down_for)}, so a fresh "
+                    f"connection to {self.broker_host}:{self.broker_port} is being made")
+            if "rebuild" in self._link_said:
+                self.logger.debug(line)
+            else:
+                self._link_said.add("rebuild")
+                self.logger.info(line)
+            self._mqtt_connect()
+
     def _mqtt_connect(self):
-        """Create and connect paho MQTT client. Uses loop_start() for async I/O."""
+        """Create a paho client and start it connecting. Never blocks: connect_async hands
+        the connecting, and every reconnect after a drop, to paho's own thread. Called from
+        the main loop only (07-12-2026), so two clients are never made at once."""
         if not PAHO_AVAILABLE:
             return
 
+        client = None
         try:
             # Cleanly stop any existing client first. loop_stop() waits for paho's thread,
             # and that thread can itself be waiting for mqtt_lock (_resubscribe_to_gateway on
@@ -1450,7 +1689,9 @@ class Plugin(indigo.PluginBase):
                 except Exception:
                     pass
 
-            client_id = f"indigo-ramses-esp-{int(time.time())}"
+            # A random part, so two clients made in the same second never share an id. A
+            # broker drops the older of two connections with the same id (finding 62).
+            client_id = f"indigo-ramses-esp-{uuid.uuid4().hex[:12]}"
 
             # paho 2.x (v1.5.0): callback_api_version is a REQUIRED first
             # positional — omit it and 2.x raises, so the gateway never connects.
@@ -1464,9 +1705,12 @@ class Plugin(indigo.PluginBase):
                 userdata=None
             )
 
-            client.on_connect    = self._on_connect
-            client.on_disconnect = self._on_disconnect
-            client.on_message    = self._on_message
+            client.on_connect      = self._on_connect
+            client.on_disconnect   = self._on_disconnect
+            client.on_message      = self._on_message
+            client.on_connect_fail = self._on_connect_fail
+            # paho waits 1 s after a drop, doubling up to this, before each new attempt.
+            client.reconnect_delay_set(min_delay=1, max_delay=MQTT_RECONNECT_DELAY)
 
             if self.broker_username:
                 client.username_pw_set(
@@ -1478,19 +1722,28 @@ class Plugin(indigo.PluginBase):
             if getattr(self, "_first_connect_started", None) is None:
                 self._first_connect_started = self._last_connect_time
             self.logger.debug(f"Connecting to MQTT broker {self.broker_host}:{self.broker_port}")
-            client.connect(
+            # In place before paho's thread starts, so its first callback finds this client
+            # current and not stale (finding 61).
+            with self.mqtt_lock:
+                self.mqtt_client = client
+            client.connect_async(
                 host=self.broker_host,
                 port=self.broker_port,
                 keepalive=MQTT_KEEPALIVE
             )
             client.loop_start()
 
-            with self.mqtt_lock:
-                self.mqtt_client = client
-
         except Exception as exc:
-            self.logger.error(f"MQTT connection failed: {exc}")
-            self.mqtt_connected = False
+            with self.mqtt_lock:
+                if client is not None and self.mqtt_client is client:
+                    self.mqtt_client = None
+                self.mqtt_connected = False
+            line = f"MQTT connection failed: {exc}"
+            if "start" in self._link_said:
+                self.logger.debug(line)
+            else:
+                self._link_said.add("start")
+                self.logger.error(line)
 
     def _wait_for_first_connect(self, now=None, pause=time.sleep):
         """True when the broker is connected. In the first MQTT_START_GRACE_SECONDS after
@@ -1530,6 +1783,22 @@ class Plugin(indigo.PluginBase):
     # MQTT Callbacks (run on paho's background thread - NO Indigo API calls here)
     # --------------------------------------------------------------------------
 
+    def _stale_client(self, client):
+        """True for a callback from a client that has since been replaced. paho's thread
+        for an old client can still call back after the new one is in place, and its news
+        is about a connection that no longer matters (finding 62)."""
+        current = self.mqtt_client
+        return current is not None and client is not current
+
+    def _say_link(self, key, level, line):
+        """Say something about the broker link once in a spell, then keep it to DEBUG.
+        A broker that keeps refusing used to log a line on every attempt."""
+        if key in self._link_said:
+            self.logger.debug(line)
+            return
+        self._link_said.add(key)
+        getattr(self.logger, level)(line)
+
     def _on_connect(self, client, userdata, flags, reason_code, properties=None):
         """Called by paho when connection is established or fails.
 
@@ -1537,8 +1806,13 @@ class Plugin(indigo.PluginBase):
         .is_failure and a readable str(), `properties` is None on MQTT 3.1.1, and
         `flags` is a ConnectFlags dataclass (unused here).
         """
+        if self._stale_client(client):
+            return
         if not reason_code.is_failure:
             self.mqtt_connected = True
+            # A new spell: the next drop or refusal is news again.
+            self._link_said.clear()
+            self._refusals_said.discard("mqtt")
             # The first connect is part of starting up; a REconnect is news.
             line = f"MQTT connected to {self.broker_host}:{self.broker_port}"
             if self._mqtt_connected_before:
@@ -1563,11 +1837,13 @@ class Plugin(indigo.PluginBase):
             # name or password", ...). Under VERSION2 even a 3.1.1 broker's
             # CONNACK errors arrive as MQTT-v5 reason codes, so the old 1-5 int
             # label table could never have matched again — deleted in v1.5.0.
-            self.logger.error(f"MQTT connection refused: {reason_code}")
+            self._say_link("refused", "error", f"MQTT connection refused: {reason_code}")
 
     def _on_disconnect(self, client, userdata, disconnect_flags,
                        reason_code, properties=None):
         """Called by paho when disconnected. paho 2.x VERSION2 signature."""
+        if self._stale_client(client):
+            return
         self.mqtt_connected = False
         self.gateway_subscribed = False
         # Normalise the ReasonCode to an int at the boundary so the clean-vs-
@@ -1579,10 +1855,10 @@ class Plugin(indigo.PluginBase):
         except (AttributeError, TypeError, ValueError):
             rc_val = 0 if reason_code in (0, None) else 1
         if rc_val != 0:
-            self.logger.warning(
-                f"MQTT unexpected disconnect ({reason_code}) - will reconnect "
-                f"in {MQTT_RECONNECT_DELAY}s"
-            )
+            self._say_link(
+                "dropped", "warning",
+                f"MQTT link to the broker dropped ({reason_code}). paho is reconnecting by "
+                f"itself")
         else:
             self.logger.info("MQTT disconnected cleanly")
 
@@ -1594,9 +1870,21 @@ class Plugin(indigo.PluginBase):
                         self.pending_updates[zone_idx] = {}
                     self.pending_updates[zone_idx]["offline"] = True
 
+    def _on_connect_fail(self, client, userdata):
+        """Called by paho when an attempt to connect could not reach the broker at all."""
+        if self._stale_client(client):
+            return
+        self.mqtt_connected = False
+        self._say_link(
+            "unreachable", "warning",
+            f"Cannot reach the MQTT broker at {self.broker_host}:{self.broker_port}. paho "
+            f"keeps trying by itself")
+
     def _on_message(self, client, userdata, msg):
         """Called by paho for every received MQTT message. Must not call Indigo API."""
         try:
+            if self._stale_client(client):
+                return
             topic   = msg.topic
             payload = msg.payload.decode("utf-8", errors="replace")
 
@@ -1609,7 +1897,10 @@ class Plugin(indigo.PluginBase):
             # RAMSES/GATEWAY/<gw_id>/rx        -> 4 parts: radio message stream
             if len(parts) == 3 and parts[0] == "RAMSES" and parts[1] == "GATEWAY":
                 self._handle_info_message(topic, payload, parts)
-            elif topic.endswith("/rx"):
+            elif (len(parts) == 4 and parts[0] == "RAMSES" and parts[1] == "GATEWAY"
+                  and parts[3] == "rx" and parts[2] == self.gateway_id):
+                # Only our gateway's radio. Frames still arriving from a gateway the user has
+                # just replaced in Configure are dropped (07-12-2026).
                 self._handle_rx_message(payload)
 
         except Exception as exc:
@@ -1639,27 +1930,27 @@ class Plugin(indigo.PluginBase):
                         # runConcurrentThread sends the alert after GATEWAY_OFFLINE_DELAY
                         # seconds — if the gateway recovers before then, the timer is
                         # cancelled and no alert is sent.
-                        if self.gateway_offline_since is None and not self.gateway_alert_sent:
-                            self.gateway_offline_since = time.time()
+                        self._arm_outage(time.time())
                     elif payload_lower == "online":
                         prev_online = self.gateway_online
-                        was_deaf    = self.gateway_deaf
                         self.gateway_online = True
-                        self._rx_listen_since = time.time()
-                        if self.gateway_deaf and self._deaf_reason == DEAF_CONTROLLER:
-                            # Rejoining the broker proves nothing about the controller:
-                            # only hearing it ends this outage (see _note_rx). After a
-                            # watchdog power cycle that takes a minute or two.
-                            return
-                        self.gateway_offline_since = None   # cancel any pending offline timer
                         # A gateway that has just (re)joined gets a fresh listening window
                         # before it can be called deaf again - after a power cycle, say.
-                        self.gateway_deaf = False
-                        self._deaf_reason = ""
-                        # Send "restored" only if the offline alert was actually sent
-                        if (prev_online is False or was_deaf) and self.gateway_alert_sent:
+                        self._rx_listen_since = time.time()
+                        if self.gateway_deaf:
+                            # Rejoining the broker proves nothing about the radio: only a
+                            # radio message ends a deaf spell (see _note_rx), and only our
+                            # controller ends a controller one. Ending it here restarted the
+                            # watchdog's clock on every rejoin and sent "back" for a
+                            # gateway still hearing nothing (07-12-2026, finding 13).
+                            return
+                        self.gateway_offline_since = None   # cancel any pending offline timer
+                        # Send "restored" only if the offline alert was actually sent. The
+                        # latch is cleared either way, so a stale one cannot stop the next
+                        # outage from being timed (finding 12).
+                        if prev_online is False and self.gateway_alert_sent:
                             self.pending_gateway_alert = "restored"
-                            self.gateway_alert_sent    = False
+                        self.gateway_alert_sent = False
                 return
 
             if self.gateway_id:
@@ -1680,8 +1971,7 @@ class Plugin(indigo.PluginBase):
             with self.pending_lock:
                 if payload_lower == "offline":
                     self.gateway_online = False
-                    if self.gateway_offline_since is None and not self.gateway_alert_sent:
-                        self.gateway_offline_since = time.time()
+                    self._arm_outage(time.time())
                 else:
                     self.gateway_online = True
 
@@ -1768,6 +2058,10 @@ class Plugin(indigo.PluginBase):
             self.gateway_deaf = False
             self._deaf_reason = ""
             self.gateway_offline_since = None
+            # A fresh window for the controller and the room temperatures: after a long
+            # spell, the first thing heard is often a valve, and the controller's last
+            # message is from before the spell (finding 82).
+            self._rx_listen_since = now
             if self.gateway_alert_sent:
                 self.pending_gateway_alert = "restored"
                 self.gateway_alert_sent    = False
@@ -1786,6 +2080,17 @@ class Plugin(indigo.PluginBase):
         fields = msg_str.split()
         return len(fields) > 3 and fields[3] == cid
 
+    def _arm_outage(self, now):
+        """Start timing an outage, unless one is already being timed. Caller holds
+        pending_lock.
+
+        Starting one also clears the "alert sent" latch (07-12-2026, finding 12). A latch
+        left over from an earlier outage used to stop the next one being timed at all, so
+        it was never alerted and the watchdog never acted on it."""
+        if self.gateway_offline_since is None:
+            self.gateway_offline_since = now
+            self.gateway_alert_sent    = False
+
     @staticmethod
     def _gateway_is_deaf(now, connected, online, subscribed, last_rx, listen_since,
                          limit=GATEWAY_DEAF_SECONDS):
@@ -1802,20 +2107,20 @@ class Plugin(indigo.PluginBase):
         with self.pending_lock:
             online = self.gateway_online
             if self.gateway_deaf:
-                if self.gateway_offline_since is None:
-                    self.gateway_offline_since = now
+                self._arm_outage(now)
                 return
         if not self._gateway_is_deaf(now, self.mqtt_connected, online,
                                      self.gateway_subscribed, self._last_rx_time,
                                      self._rx_listen_since):
             self._check_controller_silent(now, online)
+            if not self.gateway_deaf:
+                self._check_temp_feed(now)
             return
         quiet = now - max(self._last_rx_time, self._rx_listen_since)
         with self.pending_lock:
             self.gateway_deaf = True
             self._deaf_reason = DEAF_RADIO
-            if self.gateway_offline_since is None:
-                self.gateway_offline_since = now
+            self._arm_outage(now)
         self.logger.warning(
             f"The gateway says it is online but has passed on no radio messages for "
             f"{quiet / 60:.0f} minutes, so it is being treated as offline. Evohome cannot "
@@ -1839,14 +2144,60 @@ class Plugin(indigo.PluginBase):
         with self.pending_lock:
             self.gateway_deaf = True
             self._deaf_reason = DEAF_CONTROLLER
-            if self.gateway_offline_since is None:
-                self.gateway_offline_since = now
+            self._arm_outage(now)
         self.logger.warning(
             f"The gateway has heard nothing from the Evohome controller "
             f"{self.controller_id} for {quiet / 60:.0f} minutes, though other heating "
             f"devices are still being heard. Radiator settings cannot reach Evohome "
             f"until it is heard again, so the gateway is being treated as offline."
         )
+
+    def _check_temp_feed(self, now):
+        """Main thread. The controller's room temperatures (30C9), watched on their own
+        (07-12-2026, finding 17).
+
+        On 17-10-2026 they stopped for an hour while the controller was still heard, so
+        nothing called it an outage and nothing said so. This says it once, in the log and
+        by Pushover, and once more when they arrive again. It is not a gateway outage:
+        settings still reach the controller, so nothing is refused and the watchdog does
+        not restart the gateway for it. No request is sent to the controller either."""
+        last    = self._last_ctl_temp_time
+        alerted = self._temp_feed_alerted
+        if alerted is not None:
+            if last > alerted:
+                gap = duration_words(last - self._temp_feed_quiet_since)
+                self.logger.info(
+                    f"Room temperatures from the Evohome controller are arriving again "
+                    f"after {gap}")
+                self._send_pushover(
+                    "tempfeed", "Temperatures", TITLE_TEMPS_BACK,
+                    f"Room temperatures from the Evohome controller are arriving again after "
+                    f"{gap}, so the room temperatures in Indigo are up to date again.",
+                    "0", kind=KIND_RESTORED)
+                self._temp_feed_alerted     = None
+                self._temp_feed_quiet_since = 0.0
+            return
+        # Only while everything else is working: a gateway or broker outage already
+        # explains the silence, and has alerts of its own.
+        if not (self.controller_id and self.mqtt_connected and self.gateway_subscribed
+                and self.gateway_online is True and not self.gateway_deaf):
+            return
+        since = max(last, self._rx_listen_since)
+        if now - since < TEMP_FEED_SILENT_SECONDS:
+            return
+        self._temp_feed_alerted     = now
+        self._temp_feed_quiet_since = since
+        gap = duration_words(now - since)
+        self.logger.warning(
+            f"The Evohome controller {self.controller_id} is still being heard, but it has "
+            f"sent no room temperatures for {gap}. The room temperatures in Indigo are not "
+            f"being updated until they arrive again")
+        self._send_pushover(
+            "tempfeed", "Temperatures", TITLE_TEMPS_LOST,
+            f"The Evohome controller is still being heard, but it has sent no room "
+            f"temperatures for {gap}, when it normally sends them about every 3 minutes. "
+            f"The room temperatures in Indigo are not being updated until they arrive again.",
+            "0", kind=KIND_OFFLINE)
 
     def _queue_setpoint(self, zone_idx, setpoint_c, until=None):
         """Accept the latest intent per zone; the worker spaces physical sends.
@@ -1983,17 +2334,31 @@ class Plugin(indigo.PluginBase):
             if queued_expired or expired or age >= SETPOINT_FORGET_SECONDS:
                 with self.pending_lock:
                     self.pending_setpoints.pop(zone_idx, None)
-                self.logger.warning(f"Zone {zone_idx}: waiting setpoint expired without confirmation")
+                if queued_expired and not self.mqtt_connected:
+                    # Say why, and name the room (07-12-2026, finding 64): the old line
+                    # read as if Evohome had ignored a command that never left.
+                    self.logger.warning(
+                        f"The setting of {rec['sp']:.1f} degrees for '{dev.name}' was never "
+                        f"sent, because the plugin had no connection to its MQTT broker.")
+                else:
+                    self.logger.warning(
+                        f"Zone {zone_idx}: waiting setpoint expired without confirmation")
                 continue
             if budget_first is not None and age >= SETPOINT_GIVE_UP_SECONDS:
                 with self.pending_lock:
                     self.pending_setpoints.pop(zone_idx, None)
                 dev = self._find_zone_device(zone_idx)
                 name = dev.name if dev is not None else f"Zone {zone_idx}"
-                self.logger.warning(
-                    f"Evohome has not confirmed {rec['sp']:.1f} degC for '{name}' after "
-                    f"{rec['sends']} attempts over {age / 60:.0f} minutes. The controller "
-                    f"may not have received it.")
+                if not self.mqtt_connected:
+                    self.logger.warning(
+                        f"The setting of {rec['sp']:.1f} degrees for '{name}' was given up "
+                        f"after {duration_words(age)}, because the plugin lost its connection "
+                        f"to its MQTT broker before Evohome reported it.")
+                else:
+                    self.logger.warning(
+                        f"Evohome has not confirmed {rec['sp']:.1f} degC for '{name}' after "
+                        f"{rec['sends']} attempts over {age / 60:.0f} minutes. The controller "
+                        f"may not have received it.")
                 continue
             if rec["sends"] < SETPOINT_MAX_SENDS and (
                     first is None or now - rec["last"] >= SETPOINT_RESEND_SECONDS):
@@ -2019,6 +2384,7 @@ class Plugin(indigo.PluginBase):
     def _set_gateway_id(self, gw_id):
         """Store gateway ID and queue persist to prefs (done by main thread). Subscribe to rx."""
         self.gateway_id = gw_id
+        self._refusals_said.discard("nogateway")
 
         # Queue prefs write for the main thread - writing pluginPrefs from the MQTT
         # callback thread triggers closedPrefsConfigUi which disconnects MQTT.
@@ -2287,12 +2653,13 @@ class Plugin(indigo.PluginBase):
             if self.debug:
                 self.logger.debug(f"30C9: Zone {zone_idx} = {temp_c:.2f}degC")
 
+            # A real room temperature from our controller: the feed _check_temp_feed watches.
+            self._last_ctl_temp_time = time.time()
             with self.pending_lock:
-                if zone_idx not in self.pending_updates:
-                    self.pending_updates[zone_idx] = {}
-                self.pending_updates[zone_idx]["temp"]          = temp_c
-                self.pending_updates[zone_idx]["controller_id"] = controller_id
-                self.pending_updates[zone_idx]["ts"]            = ts
+                update = self._fresh_pending(zone_idx)
+                update["temp"]          = temp_c
+                update["controller_id"] = controller_id
+                update["ts"]            = ts
 
     def _parse_opcode_2309(self, fields, payload_hex, ts):
         """
@@ -2326,12 +2693,11 @@ class Plugin(indigo.PluginBase):
                 self.logger.debug(f"2309: Zone {zone_idx} setpoint = {setpoint_c:.2f}degC")
 
             with self.pending_lock:
-                if zone_idx not in self.pending_updates:
-                    self.pending_updates[zone_idx] = {}
-                self.pending_updates[zone_idx]["setpoint"]      = setpoint_c
-                self.pending_updates[zone_idx]["controller_id"] = controller_id
-                self.pending_updates[zone_idx]["ts"]            = ts
-                self.pending_updates[zone_idx]["sp_rx"]         = time.time()
+                update = self._fresh_pending(zone_idx)
+                update["setpoint"]      = setpoint_c
+                update["controller_id"] = controller_id
+                update["ts"]            = ts
+                update["sp_rx"]         = time.time()
 
     def _parse_opcode_2349(self, fields, payload_hex, ts):
         """
@@ -2366,18 +2732,29 @@ class Plugin(indigo.PluginBase):
             )
 
         with self.pending_lock:
-            if zone_idx not in self.pending_updates:
-                self.pending_updates[zone_idx] = {}
+            update = self._fresh_pending(zone_idx)
             # Only carry setpoint when it is KNOWN. An unknown setpoint (raw 0x7FFF) must not
             # clobber a valid setpointHeat with 0.0 — _apply_mode_update skips it when absent.
             if setpoint_c is not None:
-                self.pending_updates[zone_idx]["setpoint"] = setpoint_c
-            self.pending_updates[zone_idx]["mode"]          = mode_str
-            self.pending_updates[zone_idx]["mode_byte"]     = mode_byte
-            self.pending_updates[zone_idx]["until"]         = until_str
-            self.pending_updates[zone_idx]["controller_id"] = controller_id
-            self.pending_updates[zone_idx]["ts"]            = ts
-            self.pending_updates[zone_idx]["rx"]            = time.time()
+                update["setpoint"] = setpoint_c
+            update["mode"]          = mode_str
+            update["mode_byte"]     = mode_byte
+            update["until"]         = until_str
+            update["controller_id"] = controller_id
+            update["ts"]            = ts
+            update["rx"]            = time.time()
+
+    def _fresh_pending(self, zone_idx):
+        """The zone's waiting update, for a reading just heard from our controller.
+        Caller holds pending_lock.
+
+        A reading heard now proves the link is up, so an "offline" flag queued by an
+        earlier broker drop is removed (07-12-2026, finding 59). Before, a drop threw away
+        every reading still waiting, and a quick reconnect left the zone marked offline
+        with fresh readings discarded."""
+        update = self.pending_updates.setdefault(zone_idx, {})
+        update.pop("offline", None)
+        return update
 
     def _parse_opcode_0004(self, fields, payload_hex, ts):
         """
@@ -2818,36 +3195,83 @@ class Plugin(indigo.PluginBase):
                 self.logger.debug(f"Could not write gatewayStatus on '{dev.name}': {exc}")
 
     def _send_gateway_alert(self, status):
-        """Send Pushover notification for gateway offline/restored. Called from main thread only."""
+        """Send Pushover notification for gateway offline/restored. Called from main thread only.
+
+        Plain sentences that say what is wrong, for how long, and what happens next
+        (07-12-2026, findings 85 and 89). A restart is promised only when one is really
+        due, timed from when the outage began."""
+        now = time.time()
+        gw  = f" {self.gateway_id}" if self.gateway_id else ""
         if status == "offline":
             with self.pending_lock:
                 self._alerted_reason = self._deaf_reason if self.gateway_deaf else ""
-        if self._alerted_reason == DEAF_CONTROLLER:
-            if status == "offline":
-                title    = "Evohome controller not heard"
-                message  = ("The heating gateway has stopped hearing the Evohome controller, "
-                            "though it still hears the radiator valves. Changes to radiator "
-                            "temperatures cannot reach the house until it is heard again.")
-                if self.wd_enabled and self.wd_plug_id:
-                    message += (f" The gateway will be restarted in about "
-                                f"{self.wd_offline_minutes} minutes to try to clear it.")
-                priority = "1"
+                offline_since = self.gateway_offline_since
+            self._alerted_since = offline_since if offline_since is not None else now
+            dur     = duration_words(now - self._alerted_since)
+            promise = self._restart_promise(now, offline_since)
+            if self._alerted_reason == DEAF_CONTROLLER:
+                title   = TITLE_CONTROLLER_LOST
+                message = ("The heating gateway has stopped hearing the Evohome controller, "
+                           "though it still hears the radiator valves. Changes to radiator "
+                           "temperatures cannot reach the house until it is heard again.")
+            elif self._alerted_reason == DEAF_RADIO:
+                title   = TITLE_GATEWAY_DEAF
+                message = (f"The heating gateway{gw} says it is online, but it has passed on no "
+                           f"radio messages for {dur}, so radiator changes from Indigo cannot "
+                           f"reach Evohome until it does.")
+            elif offline_since is None:
+                title   = TITLE_GATEWAY_LOST
+                message = (f"The heating gateway{gw} has gone offline, so radiator changes from "
+                           f"Indigo cannot reach Evohome until it is back.")
             else:
-                title    = "Evohome controller heard again"
-                message  = ("The heating gateway is hearing the Evohome controller again, "
-                            "so radiator temperatures can be set as normal.")
-                priority = "0"
-                self._alerted_reason = ""
-        elif status == "offline":
-            title    = "RAMSES Gateway Offline"
-            message  = (f"RAMSES ESP gateway {self.gateway_id or 'unknown'} has gone offline"
-                        f" — Evohome radiator control suspended")
-            priority = "1"   # high
+                title   = TITLE_GATEWAY_LOST
+                message = (f"The heating gateway{gw} has been offline for {dur}, so radiator "
+                           f"changes from Indigo cannot reach Evohome until it is back.")
+            self._send_pushover("gateway", "Gateway", title, message + promise, "1",
+                                kind=KIND_OFFLINE)
+            return
+
+        since = self._alerted_since
+        after = f" after {duration_words(now - since)}" if since is not None else ""
+        if self._alerted_reason == DEAF_CONTROLLER:
+            title   = TITLE_CONTROLLER_BACK
+            message = (f"The heating gateway is hearing the Evohome controller again{after}, so "
+                       f"radiator temperatures can be set as normal.")
+        elif self._alerted_reason == DEAF_RADIO:
+            title   = TITLE_GATEWAY_BACK
+            message = (f"The heating gateway{gw} is passing on radio messages again{after}, so "
+                       f"radiator changes can reach Evohome as normal.")
         else:
-            title    = "RAMSES Gateway Restored"
-            message  = f"RAMSES ESP gateway {self.gateway_id or 'unknown'} is back online"
-            priority = "0"   # normal
-        self._send_pushover("gateway", "Gateway", title, message, priority, kind=status)
+            title   = TITLE_GATEWAY_BACK
+            message = (f"The heating gateway{gw} is back online{after}, so radiator changes can "
+                       f"reach Evohome as normal.")
+        self._alerted_reason = ""
+        self._alerted_since  = None
+        self._send_pushover("gateway", "Gateway", title, message, "0", kind=KIND_RESTORED)
+
+    def _restart_promise(self, now, offline_since):
+        """What the watchdog will do about an outage, as a sentence for the offline alert,
+        or "" when it is switched off. Reads the watchdog's state and changes nothing.
+
+        Until 07-12-2026 the alert promised a restart "in about 15 minutes" whatever the
+        watchdog would really do: counted from the alert rather than the outage, after the
+        day's restarts were spent, or with its plug unreachable (finding 85)."""
+        if not (self.wd_enabled and self.wd_plug_id):
+            return ""
+        today = time.strftime("%Y-%m-%d", time.localtime(now))
+        spent = self.wd_cycles_today if self.wd_cycle_day == today else 0
+        if spent >= self.wd_max_cycles:
+            times = {1: "once", 2: "twice"}.get(spent, f"{count_words(spent)} times")
+            return (f" It has already been restarted {times} today, the most allowed, so it "
+                    f"will not be restarted again automatically today.")
+        dev = self._plug_device()
+        if dev is None or self._plug_unreachable_reason(dev):
+            return (" Its plug cannot be reached at the moment, so it may not be possible to "
+                    "restart it automatically.")
+        due = (max(offline_since if offline_since is not None else now, self.wd_last_cycle_ts)
+               + self.wd_offline_minutes * 60)
+        return (f" The gateway will be restarted in about {duration_words(max(60, due - now))} "
+                f"to try to clear it.")
 
     # ------------------------------------------------------------------
     # Pushover sending, with a second chance (17-Nov-2026)
@@ -2866,36 +3290,104 @@ class Plugin(indigo.PluginBase):
         waiting = self.alert_outbox.pending.get(sender)
         if waiting is None:
             return
-        outcome, reason = self._pushover_try(waiting)
+        outcome, reason = self._pushover_try(waiting, sender, tag)
+        if outcome == "slow":
+            return          # still being handed over: _collect_pushover_job records it
         if outcome == "absent":
             self.alert_outbox.discard(sender)
             self.logger.warning(
-                f"[{tag}] Pushover not enabled — alert not sent: {waiting['title']}")
+                f"[{tag}] Pushover not enabled - alert not sent: {waiting['title']}")
             return
         line = self.alert_outbox.record(sender, outcome == "sent", time.time(), reason)
         self._log_alert_line(tag, line)
 
-    def _pushover_try(self, waiting):
-        """Hand one alert to the Pushover plugin. Returns ("sent" | "failed" | "absent", why).
+    def _pushover_try(self, waiting, sender="", tag=""):
+        """Hand one alert to the Pushover plugin.
 
-        Never raises. A Pushover plugin that is enabled but not running counts as a failure
-        to try again; one that is not there or is switched off does not.
+        Returns ("sent" | "failed" | "absent" | "slow", why). Never raises. A Pushover
+        plugin that is enabled but not running counts as a failure to try again; one that
+        is not there or is switched off does not.
+
+        The hand-over runs on a thread of its own (07-12-2026, finding 16). The Pushover
+        plugin's send has no time limit, so a slow internet once held the whole main loop.
+        This waits PUSHOVER_WAIT_SECONDS; a send still going after that is "slow", and
+        _collect_pushover_job records its outcome on a later pass. One hand-over at a time,
+        and none while PUSHOVER_STUCK_MAX earlier ones have never answered.
         """
         try:
-            pushover = indigo.server.getPlugin("io.thechad.indigoplugin.pushover")
+            pushover = indigo.server.getPlugin(PUSHOVER_PLUGIN_ID)
             if not pushover or not pushover.isEnabled():
                 return "absent", ""
             if not pushover.isRunning():
                 return "failed", "the Pushover plugin is enabled but not running"
-            pushover.executeAction("send", props={
-                "msgTitle":    waiting["title"],
-                "msgBody":     waiting["body"],
-                "msgPriority": waiting["priority"],
-                "msgSound":    "vibrate",   # vibrate only, no sound
-            })
-            return "sent", ""
         except Exception as exc:
             return "failed", str(exc)
+        if self._pushover_job is not None:
+            return "failed", "an earlier alert is still being handed to the Pushover plugin"
+        self._pushover_stuck = [t for t in self._pushover_stuck if t.is_alive()]
+        if len(self._pushover_stuck) >= PUSHOVER_STUCK_MAX:
+            return "failed", (f"the Pushover plugin has not answered the last "
+                              f"{count_words(PUSHOVER_STUCK_MAX)} alerts")
+        props = {
+            "msgTitle":    waiting["title"],
+            "msgBody":     waiting["body"],
+            "msgPriority": waiting["priority"],
+            "msgSound":    "vibrate",   # vibrate only, no sound
+        }
+        job = {"thread": None, "sender": sender, "tag": tag, "message": waiting,
+               "started": time.time(), "result": None, "error": None, "done": False}
+
+        def _hand_over():
+            try:
+                job["result"] = pushover.executeAction("send", props=props)
+            except Exception as exc:
+                job["error"] = exc
+            finally:
+                job["done"] = True
+
+        thread = threading.Thread(target=_hand_over, name="RAMSES-Pushover", daemon=True)
+        job["thread"] = thread
+        try:
+            thread.start()
+        except Exception as exc:
+            return "failed", f"no thread could be started to send it ({exc})"
+        thread.join(PUSHOVER_WAIT_SECONDS)
+        if not thread.is_alive():
+            return self._pushover_outcome(job)
+        self._pushover_job = job
+        return "slow", ""
+
+    @staticmethod
+    def _pushover_outcome(job):
+        """What a finished hand-over came to. Only an explicit False from the Pushover
+        plugin is a refusal: it answers None when it has taken the alert."""
+        if job.get("error") is not None:
+            return "failed", str(job["error"])
+        if job.get("result") is False:
+            return "failed", "the Pushover plugin refused it"
+        return "sent", ""
+
+    def _collect_pushover_job(self, now):
+        """Record a hand-over that was still going when _pushover_try stopped waiting.
+        One with no answer after PUSHOVER_ABANDON_SECONDS counts as failed, so the outbox
+        tries it again. Main thread only."""
+        job = self._pushover_job
+        if job is None:
+            return
+        if job["thread"].is_alive():
+            if now - job["started"] < PUSHOVER_ABANDON_SECONDS:
+                return
+            self._pushover_stuck.append(job["thread"])
+            outcome, reason = "failed", (f"the Pushover plugin had not answered after "
+                                         f"{duration_words(now - job['started'])}")
+        else:
+            outcome, reason = self._pushover_outcome(job)
+        self._pushover_job = None
+        sender = job["sender"]
+        if self.alert_outbox.pending.get(sender) is not job["message"]:
+            return          # a newer message from the same sender has replaced it
+        line = self.alert_outbox.record(sender, outcome == "sent", now, reason)
+        self._log_alert_line(job["tag"] or self._ALERT_TAGS.get(sender, "Alerts"), line)
 
     def _log_alert_line(self, tag, line):
         if not line:
@@ -2904,15 +3396,18 @@ class Plugin(indigo.PluginBase):
         log = self.logger.warning if level == "warning" else self.logger.info
         log(f"[{tag}] {text}")
 
-    _ALERT_TAGS = {"gateway": "Gateway", "watchdog": "Watchdog"}
+    _ALERT_TAGS = {"gateway": "Gateway", "watchdog": "Watchdog", "watchdog-help": "Watchdog",
+                   "broker": "Broker", "tempfeed": "Temperatures"}
 
     def _retry_alerts(self, now):
-        """Main loop, every pass: drop alerts that have waited too long, retry those due.
+        """Main loop, every pass: record a slow hand-over, drop alerts that have waited too
+        long, retry those due.
 
         The outbox decides both, so this cannot loop for ever: an alert is dropped 30 minutes
         after it was raised, and is tried at most once a minute until then.
         """
         try:
+            self._collect_pushover_job(now)
             for sender_line in self.alert_outbox.give_up(now):
                 self.logger.warning(f"[Alerts] {sender_line[1]}")
             for sender in self.alert_outbox.due(now):
@@ -2938,31 +3433,26 @@ class Plugin(indigo.PluginBase):
         if decision == "idle":
             return
 
+        dur = duration_words(now - offline_since)
         if decision == "giveup":
             if not self.wd_gave_up_alerted:
                 self.wd_gave_up_alerted = True
                 self.logger.warning(
-                    f"[Watchdog] {self._outage_words()[1]} but daily cycle cap "
-                    f"({self.wd_max_cycles}) reached — manual attention needed"
-                )
+                    f"[Watchdog] {self._outage_phrase(dur)}, and the most restarts allowed in "
+                    f"a day ({self.wd_max_cycles}) have been used, so it needs looking at")
                 self._send_watchdog_pushover(
-                    "RAMSES watchdog giving up",
-                    f"{self._outage_words()[1]} after {self.wd_cycles_today} power "
-                    f"cycle(s) today — it needs a human.",
-                    priority="1",
-                )
+                    TITLE_GIVING_UP, self._giving_up_text(dur, self.wd_cycles_today),
+                    priority="1")
             return
 
         # decision == "cycle"
         dev = self._plug_device()
         if dev is None:
             self.logger.error(
-                f"[Watchdog] Configured plug device {self.wd_plug_id} not found — "
+                f"[Watchdog] Configured plug device {self.wd_plug_id} not found - "
                 f"reselect it in Plugins -> RAMSES ESP -> Configure"
             )
             return
-
-        mins = int((now - offline_since) // 60)
 
         # Spacing applies to every ATTEMPT, cycled or not, so a plug we cannot reach is
         # retried on the normal schedule instead of every main-loop pass.
@@ -2975,46 +3465,90 @@ class Plugin(indigo.PluginBase):
         unreachable = self._plug_unreachable_reason(dev)
         if unreachable:
             self._note_no_cycle(
-                mins,
-                f"its plug is unreachable ({unreachable}), so this looks like a network "
-                f"fault rather than a stuck gateway",
+                now - offline_since,
+                f"its plug cannot be reached ({unreachable}), which points to a network fault "
+                f"rather than a stuck gateway",
             )
             self._persist_watchdog_state()
             return
 
         self._persist_watchdog_state()
         self.logger.warning(
-            f"[Watchdog] {self._outage_words()[0]} {mins}m — power-cycling the gateway's plug "
-            f"(off {self.wd_off_seconds}s, cycle #{self.wd_cycles_today + 1} of "
-            f"{self.wd_max_cycles} today)"
+            f"[Watchdog] {self._outage_phrase(dur)}, so it is being restarted by switching "
+            f"its plug off for {self.wd_off_seconds} seconds (restart "
+            f"{self.wd_cycles_today + 1} of {self.wd_max_cycles} allowed today)"
         )
 
         # Only now is there anything to announce, and only if the plug actually moves.
         cycled = self._power_cycle_plug()
         if cycled is False:
-            self._note_no_cycle(mins, "its plug never reported the switch, so no power was cut")
+            self._note_no_cycle(now - offline_since, "its plug never reported switching off")
             self._persist_watchdog_state()
             return
 
         self.wd_cycles_today   += 1
         self.wd_no_cycle_streak = 0
         self._persist_watchdog_state()
+        if self._wd_power_lost:
+            # The power was cut and the plug has not reported coming back on, so the
+            # "may have no power" alert has gone instead. Calling it a restart would be
+            # the wrong news (07-12-2026, finding 15).
+            return
         self._send_watchdog_pushover(
-            "RAMSES watchdog power-cycled gateway",
-            f"{self._outage_words()[0]} {mins}m — plug cycled "
-            f"(#{self.wd_cycles_today} of {self.wd_max_cycles} today).",
-        )
+            TITLE_RESTARTED, self._restarted_text(dur, self.wd_cycles_today, cycled))
 
-    def _outage_words(self):
-        """("Gateway offline", "Gateway still offline"), or the same pair for a controller
-        the gateway cannot hear, so the watchdog's lines name the outage it is acting on."""
+    def _outage_kind(self):
+        """The outage the watchdog is acting on: DEAF_CONTROLLER, DEAF_RADIO, or "" for a
+        gateway that is offline."""
         with self.pending_lock:
-            controller = self.gateway_deaf and self._deaf_reason == DEAF_CONTROLLER
-        if controller:
-            return ("Evohome controller not heard", "Evohome controller still not heard")
-        return ("Gateway offline", "Gateway still offline")
+            return self._deaf_reason if self.gateway_deaf else ""
 
-    def _note_no_cycle(self, mins, reason):
+    def _outage_phrase(self, dur):
+        """The outage as the start of a sentence, for the watchdog's alerts and log lines."""
+        kind = self._outage_kind()
+        if kind == DEAF_CONTROLLER:
+            return f"The heating gateway has not heard the Evohome controller for {dur}"
+        if kind == DEAF_RADIO:
+            return f"The heating gateway has passed on no radio messages for {dur}"
+        return f"The heating gateway has been offline for {dur}"
+
+    def _restarted_text(self, dur, done, cycled):
+        """The Pushover body for a restart: why, and which of the day's restarts it was."""
+        kind = self._outage_kind()
+        if kind == DEAF_CONTROLLER:
+            text = (f"The heating gateway was restarted after not hearing the Evohome "
+                    f"controller for {dur}.")
+        elif kind == DEAF_RADIO:
+            text = f"The heating gateway was restarted after passing on no radio messages for {dur}."
+        else:
+            text = f"The heating gateway was restarted after {dur} offline."
+        most = self.wd_max_cycles
+        if done > most:
+            text += f" That makes {count_words(done)} restarts today."
+        elif most == 1:
+            text += " That is the only restart allowed today."
+        elif done == most:
+            text += f" That was the last of the {count_words(most)} restarts allowed today."
+        else:
+            text += (f" That is the {ordinal_words(done)} of {count_words(most)} restarts "
+                     f"allowed today.")
+        if cycled is None:
+            text += (" Its plug does not report whether it is on, so the restart could not "
+                     "be checked.")
+        return text
+
+    def _giving_up_text(self, dur, done):
+        """The Pushover body once the day's restarts are spent."""
+        if done <= 0:
+            return (f"{self._outage_phrase(dur)}, and no restarts are allowed today. Please "
+                    f"check the gateway and its plug.")
+        restarts = "restart" if done == 1 else "restarts"
+        have     = "has" if done == 1 else "have"
+        return (f"{self._outage_phrase(dur)}, and {count_words(done)} {restarts} today {have} "
+                f"not brought it back. No more are allowed today, so please check the gateway "
+                f"and its plug.")
+
+    def _note_no_cycle(self, secs, reason):
         """Record an attempt that did not cut power, and say so — once per outage.
 
         A cycle that never happened must not count against the daily cap: spending the budget
@@ -3024,19 +3558,20 @@ class Plugin(indigo.PluginBase):
         Pushover goes out naming the real problem.
         """
         self.wd_no_cycle_streak += 1
+        phrase = self._outage_phrase(duration_words(secs))
         if self.wd_no_cycle_streak == 1:
             self.logger.warning(
-                f"[Watchdog] {self._outage_words()[0]} {mins}m but not cycling — {reason}")
+                f"[Watchdog] {phrase}, but it is not being restarted because {reason}")
         else:
             self.logger.debug(
-                f"[Watchdog] Still not cycling (attempt {self.wd_no_cycle_streak}) — {reason}"
-            )
+                f"[Watchdog] Still not restarting it (attempt {self.wd_no_cycle_streak}) "
+                f"because {reason}")
         if self.wd_no_cycle_streak >= self.wd_max_cycles and not self.wd_no_cycle_alerted:
             self.wd_no_cycle_alerted = True
             self._send_watchdog_pushover(
-                "RAMSES watchdog cannot cycle the plug",
-                f"The gateway has been offline {mins} minutes and the watchdog has not been "
-                f"able to power-cycle it: {reason}. No power has been cut.",
+                TITLE_CANNOT_RESTART,
+                f"{phrase}, and the watchdog has not been able to restart it because "
+                f"{reason}. No power has been cut.",
                 priority="1",
             )
 
@@ -3100,7 +3635,7 @@ class Plugin(indigo.PluginBase):
                 if key in states:
                     if as_bool(states[key], default=True):
                         return ""
-                    return f"its plugin reports {key}=False"
+                    return f"its plugin's {key} state says it is offline"
         except Exception as exc:
             self.logger.debug(f"[Watchdog] Could not read plug reachability: {exc}")
         return ""
@@ -3174,9 +3709,10 @@ class Plugin(indigo.PluginBase):
         the return value above comes from the plug's own reported state, never from the calls
         completing. See the note by WD_VERIFY_SECONDS.
         """
+        self._wd_power_lost = False
         if self._plug_is_on() is False:
             self.logger.warning(
-                "[Watchdog] The plug is already OFF — the gateway has no power. "
+                "[Watchdog] The plug is already off, so the gateway has no power. "
                 "Switching it back on."
             )
         try:
@@ -3190,8 +3726,8 @@ class Plugin(indigo.PluginBase):
         if went_off is False:
             self.logger.error(
                 f"[Watchdog] The plug did not report switching off within "
-                f"{WD_VERIFY_SECONDS:.0f}s — treating the command as lost, and NOT counting "
-                f"this as a power cycle"
+                f"{WD_VERIFY_SECONDS:.0f}s, so the command is treated as lost and is NOT "
+                f"counted as a power cycle"
             )
         elif went_off is None:
             self.logger.info(
@@ -3235,15 +3771,20 @@ class Plugin(indigo.PluginBase):
                         f"(attempt {attempt}/5)"
                     )
                     continue
-                self.logger.info("[Watchdog] Gateway plug back ON — gateway rebooting")
+                self.logger.info("[Watchdog] Gateway plug back ON, the gateway is rebooting")
                 restored = True
                 break
             if not restored:
+                self._wd_power_lost = True
+                # Its own sender, so a later watchdog message cannot replace it while it
+                # waits to be sent (07-12-2026, finding 15).
                 self._send_watchdog_pushover(
-                    "RAMSES watchdog NEEDS HELP",
-                    "Could not switch the gateway plug back ON after a power cycle — the "
-                    "gateway may be without power. Check the plug.",
+                    TITLE_NEEDS_HELP,
+                    "The watchdog switched the heating gateway's plug off to restart it, and "
+                    "the plug has not reported coming back on after five tries. The gateway "
+                    "may have no power, so please check the plug.",
                     priority="1",
+                    sender="watchdog-help",
                 )
         return went_off
 
@@ -3260,9 +3801,10 @@ class Plugin(indigo.PluginBase):
         except Exception as exc:
             self.logger.debug(f"[Watchdog] Could not persist watchdog state: {exc}")
 
-    def _send_watchdog_pushover(self, title, message, priority="0"):
+    def _send_watchdog_pushover(self, title, message, priority="0", sender="watchdog"):
         """Pushover for watchdog events. Main thread only."""
-        self._send_pushover("watchdog", "Watchdog", title, message, priority)
+        self._send_pushover(sender, self._ALERT_TAGS.get(sender, "Watchdog"), title, message,
+                            priority)
 
     def _apply_zone_name_update(self, zone_idx, name):
         """
@@ -3615,9 +4157,13 @@ class Plugin(indigo.PluginBase):
         """
         now   = time.time()
         stale = self.trv_stale_hours * 3600.0
+        # Silence counts only over time the plugin was really listening (07-12-2026,
+        # finding 14): a gateway, broker or radio outage is not a valve's silence.
+        listened = self._listening.listened
         with self.trv_lock:
-            listened_long_enough = (now - self._trv_listening_since) > stale
-            summaries = {z: self.trv.zone_summary(z, now, stale, self._trv_listening_since)
+            listened_long_enough = listened(self._trv_listening_since, now) > stale
+            summaries = {z: self.trv.zone_summary(z, now, stale, self._trv_listening_since,
+                                                  listened)
                          for z in sorted(self.trv.known_zones())}
 
         if self.trv_expect_every_zone:
@@ -3626,28 +4172,73 @@ class Plugin(indigo.PluginBase):
                     summaries[zone] = unheard_summary(listened_long_enough)
 
         for zone, summary in summaries.items():
-            if summary is None or self._trv_published.get(zone) == summary:
+            if summary is None:
+                continue
+            # The sentence is part of what is compared, so an age in it ("not heard for
+            # 7 hours") moves on as the hours pass (finding 84). It changes at most hourly.
+            said = describe(summary, now)
+            if self._trv_published.get(zone) == (summary, said):
                 continue
             dev = self._find_zone_device(zone)
             if dev is None:
                 continue
             try:
-                self._write_trv_states(dev, summary, now)
-                self._trv_published[zone] = dict(summary)
+                self._write_trv_states(dev, summary, now, said)
+                self._trv_published[zone] = (dict(summary), said)
+                self._trv_zones_written.add(zone)
+                self._trv_write_failed.pop(zone, None)
             except Exception as exc:
-                self.logger.warning(f"Could not publish valve states for Zone {zone}: {exc}")
+                # Once per distinct fault per zone: this runs every 5 seconds (finding 90).
+                text = f"Could not publish valve states for Zone {zone}: {exc}"
+                if self._trv_write_failed.get(zone) == text:
+                    self.logger.debug(text)
+                else:
+                    self._trv_write_failed[zone] = text
+                    self.logger.warning(text)
 
-    def _write_trv_states(self, dev, summary, now):
+        # A zone that had valve states written and now has no summary at all: its valves
+        # were forgotten (Forget Silent Valves), and the zone is not expected to have one.
+        # Its old verdict, and a "valve silent" error, would otherwise stay for ever
+        # (finding 88).
+        for zone in sorted(self._trv_zones_written - {z for z, v in summaries.items() if v}):
+            self._trv_zones_written.discard(zone)
+            self._trv_published.pop(zone, None)
+            dev = self._find_zone_device(zone)
+            if dev is not None:
+                self._clear_trv_states(dev, now)
+
+    def _clear_trv_states(self, dev, now):
+        """Put a zone's valve states back to "unknown", and take away its valve error."""
+        try:
+            self._write_states(dev, [
+                {"key": "trvCount",       "value": 0},
+                {"key": "trvIds",         "value": ""},
+                {"key": "trvSummary",     "value": describe(None, now)},
+                {"key": "trvStatus",      "value": "unknown"},
+                {"key": "trvBatteryWarn", "value": "unknown"},
+                {"key": "trvBattery",     "value": TRV_BATTERY_UNKNOWN, "uiValue": "unknown"},
+            ])
+            if getattr(dev, "errorState", "") == "valve silent":
+                dev.setErrorStateOnServer("")
+        except Exception as exc:
+            self.logger.warning(f"Could not clear the valve states of '{dev.name}': {exc}")
+        self._trv_warned.discard(dev.id)
+
+    def _write_trv_states(self, dev, summary, now, said=None):
         """Write one zone's valve states, then its error state.
 
         This is the ONLY code that sets or clears the zone's error. Every other state
         write goes through _write_states with clearErrorState=False (1.9.0), so the
         error now lasts until a valve verdict changes it. The error is still set last.
+        _clear_trv_states takes a "valve silent" error away when the zone's valves are
+        forgotten. `said` is the zone's sentence when the caller has already made it.
         """
+        if said is None:
+            said = describe(summary, now)
         states = [
             {"key": "trvCount",   "value": summary["count"]},
             {"key": "trvIds",     "value": summary["addresses"]},
-            {"key": "trvSummary", "value": describe(summary, now)},
+            {"key": "trvSummary", "value": said},
         ]
         if summary["last_seen"]:
             states.append({"key": "trvLastSeen",
@@ -3698,7 +4289,7 @@ class Plugin(indigo.PluginBase):
                 self.logger.debug(f"Could not set error state on '{dev.name}': {exc}")
             if dev.id not in self._trv_warned:
                 self._trv_warned.add(dev.id)
-                self.logger.warning(f"[TRV] {dev.name}: {describe(summary, now)}")
+                self.logger.warning(f"[TRV] {dev.name}: {said}")
         elif summary["online"] is True:
             if dev.id in self._trv_warned:
                 self._trv_warned.discard(dev.id)
@@ -3783,7 +4374,7 @@ class Plugin(indigo.PluginBase):
             return None
 
     @classmethod
-    def _relay_decision(cls, prev, rec, demand, now, listening_since):
+    def _relay_decision(cls, prev, rec, demand, now, listening_since, listened=None):
         """The states a relay device should hold. Pure: no Indigo call, no clock read.
 
         prev             the device's current states (dict-like)
@@ -3791,6 +4382,9 @@ class Plugin(indigo.PluginBase):
         demand           {"heat": pct|None, "relay": pct|None}, or None when it cannot be
                          attributed to this relay (more than one relay on the system)
         listening_since  when this plugin started listening
+        listened         listened(since, now): seconds of that stretch the plugin could
+                         really hear the radio (07-12-2026). Without it the wall clock is
+                         used, as before.
 
         Returns (states, silent). "When it last switched" is only ever claimed from a switch
         actually SEEN: the first report after a restart, or after installation, sets the
@@ -3811,8 +4405,13 @@ class Plugin(indigo.PluginBase):
         if closed is not None and prev_status in ("on", "off") and status != prev_status:
             changed_text = datetime.fromtimestamp(rec["level_ts"]).strftime(RELAY_TS_FORMAT)
 
-        listened_long = (now - listening_since) > window
-        silent = listened_long and (heard_live is None or now - heard_live > window)
+        if listened is None:
+            def listened(since, until):
+                return max(0.0, until - since)
+        # Silent only after more than the window of real listening since the later of its
+        # last report and our start: an outage is not the relay's silence (finding 14).
+        start  = listening_since if heard_live is None else max(heard_live, listening_since)
+        silent = listened(start, now) > window
         if silent:
             answering = "silent"
         elif heard_live is not None:
@@ -3879,7 +4478,7 @@ class Plugin(indigo.PluginBase):
                 continue
             states, silent = self._relay_decision(
                 dev.states, heard.get(addr), demand if attribute else None,
-                now, self._relay_listening_since)
+                now, self._relay_listening_since, self._listening.listened)
             self._write_relay_states(dev, states, silent, now)
             self._account_relay_hour(dev, states, now)
 
@@ -4150,17 +4749,21 @@ class Plugin(indigo.PluginBase):
         """Log what is known about every valve, worst first."""
         now   = time.time()
         stale = self.trv_stale_hours * 3600.0
+        listened = self._listening.listened
         with self.trv_lock:
             addrs = self.trv.addresses()
             zones = sorted(self.trv.known_zones())
-            summaries = {z: self.trv.zone_summary(z, now, stale, self._trv_listening_since)
+            summaries = {z: self.trv.zone_summary(z, now, stale, self._trv_listening_since,
+                                                  listened)
                          for z in zones}
             silent = self.trv.silent_since(now, stale)
         indigo.server.log("=== RAMSES valve battery and liveness ===")
         indigo.server.log(f"  Valves heard: {len(addrs)} across {len(zones)} zone(s)")
         indigo.server.log(f"  Silent after: {self.trv_stale_hours} hours"
                           f"{'' if self.trv_report_faults else ' (device errors switched off)'}")
-        listening = now - self._trv_listening_since
+        # Time the radio could really be heard, not the time since start-up: an outage in
+        # between does not count towards calling a valve silent.
+        listening = listened(self._trv_listening_since, now)
         indigo.server.log(f"  Listening for: {int(listening // 60)} minutes")
         if not addrs:
             indigo.server.log("  Nothing heard yet — valves transmit only when they have "
@@ -4175,7 +4778,9 @@ class Plugin(indigo.PluginBase):
         if unplaced:
             indigo.server.log(f"  Heard but not yet placed in a zone: {', '.join(unplaced)}")
         if silent:
-            indigo.server.log("  Silent: " + ", ".join(
+            # By the wall clock, so it names the time since each was heard. Whether that is
+            # a fault is in the zone lines above, which count only time spent listening.
+            indigo.server.log(f"  Not heard for over {self.trv_stale_hours} hours: " + ", ".join(
                 f"{a} ({int(age // 3600)}h)" for a, age in silent))
         return True
 

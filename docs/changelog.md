@@ -7,6 +7,22 @@ nav_order: 12
 
 The newest version is at the top.
 
+## 1.19.4 — 7 December 2026
+
+The first batch of fixes from a deep review of the heating plugins: the link to the MQTT broker, the watch on the gateway and the alerts.
+
+- The plugin no longer stops for a minute when it loses its broker. It reconnects by itself, and makes a fresh connection only after ten minutes down.
+- Losing the MQTT broker for five minutes sends an alert, and its return sends another.
+- If room temperatures stop arriving for 20 minutes while the controller is still heard, the Event Log and an alert say so once, and again when they return.
+- A gateway that passes on no radio messages stays offline until it passes one on, not until it rejoins the broker.
+- Valve and boiler relay silence counts only time the plugin could hear the radio, so an outage no longer makes every valve silent.
+- A valve last heard before a restart is no longer called answering, and the valve summary's age moves on as the hours pass.
+- Every alert is now a plain sentence under a title that gives the news. The offline alert says when, or whether, the gateway will be restarted.
+- Alerts reach the Pushover plugin without holding up the heating, and "may have no power" is no longer replaced by "restarted".
+- Clearing or changing the gateway ID, or the broker user name or password, takes effect on Save with no restart.
+- Settings refused while the broker is down or the gateway is not yet found are logged once as a warning. A setting lost to a broker outage blames the broker, not Evohome.
+- Forgetting a zone's only valve clears its valve silent error. Readings that arrive just after a broker drop are kept. A missing paho library gives the right advice.
+
 ## 1.19.3 — 3 December 2026
 
 A radiator setting sent straight after the plugin starts is now really kept. 1.19.1 was meant to fix this, but its wait only began once the broker connection had started, two seconds after the plugin says it is ready, and EvoHome Heating Controller sends its first settings within a tenth of a second of that. So after each restart those settings were still refused with "MQTT not connected" and arrived only on the heating plugin's next five-minute pass. The wait now starts when the plugin says it is ready and lasts up to six seconds.

@@ -33,18 +33,18 @@ On my own HR92 valves, the reading has only ever been 50% or 100%, which suggest
 
 ## When a valve goes silent
 
-When a valve has not been heard for longer than **Report a valve silent after (hours)**, the zone's **Valve Status** changes to **Silent**, the Event Log gets one warning naming the zone, and the device shows **valve silent** as an error in the device list. Anything that watches for devices in error, such as my Device Health Monitor plugin, sees it. The error stays in place while the zone's temperature and setpoint go on updating, and only clears when the valve is heard again, when the log says it is answering again.
+When a valve has not been heard for longer than **Report a valve silent after (hours)**, the zone's **Valve Status** changes to **Silent**, the Event Log gets one warning naming the zone, and the device shows **valve silent** as an error in the device list. Anything that watches for devices in error, such as my Device Health Monitor plugin, sees it. The error stays in place while the zone's temperature and setpoint go on updating, and only clears when the valve is heard again, when the log says it is answering again. **Valve Summary** says how long the valve has gone unheard, and moves on as the hours pass.
 
 If you would rather not have the device marked in error, untick **Mark the zone device in error when a valve goes silent**. The states still change, but there is no error and no warning in the log, and an error already showing clears the next time the zone's valve news changes.
 
 A zone the plugin has a device for, but from which it has never heard a valve at all, is treated the same way once the plugin has been listening for longer than the silence time. That catches a valve that was already dead before the plugin started. If one of your zones has no radiator valve — underfloor heating, say, or a zone driven by a relay — untick **Warn when a zone's valve has never been heard at all**, or that zone will report a silent valve for ever.
 
-## After a restart
+## After a restart or an outage
 
-A valve cannot be called silent for a stretch when the plugin was not listening. So after a restart, a valve counts as silent only once it has been heard since the restart and then gone quiet, or once the plugin has been listening for longer than the silence time. Until then its status stays **Not known yet**.
+A valve cannot be called silent for a stretch when the plugin was not listening. The plugin counts only the time it could really hear the radio. Time when the gateway was offline, was passing on nothing or was not hearing the controller, or when the plugin had lost its broker, does not count. So a valve counts as silent only once the plugin has spent longer than the silence time listening, counted from when the valve was last heard or from the restart, whichever is later. Until then its status stays **Not known yet**, and **Valve Summary** names any valve that has not been heard for a while and says the plugin has not been listening for long enough to tell whether that is a fault.
 
 ## When you replace a valve
 
-The old valve's address stays on the zone and, once it has gone quiet for long enough, marks the zone silent. When the old valve has not been heard for a week, choose **Plugins → RAMSES ESP → Forget Valves Not Heard For 7 Days** to drop it. The plugin never forgets a valve by itself, because a valve that has died is exactly the one that goes quiet.
+The old valve's address stays on the zone and, once it has gone quiet for long enough, marks the zone silent. When the old valve has not been heard for a week, choose **Plugins → RAMSES ESP → Forget Valves Not Heard For 7 Days** to drop it. The plugin never forgets a valve by itself, because a valve that has died is exactly the one that goes quiet. If that leaves a zone with no valve at all and **Warn when a zone's valve has never been heard at all** is unticked, the zone's valve states go back to **Not known yet** and any **valve silent** error clears.
 
 To see everything the plugin knows about the valves, choose **Plugins → RAMSES ESP → Show Valve Battery and Liveness**. The [plugin menu](plugin-menu.md) page explains what it writes.

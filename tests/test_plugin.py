@@ -295,7 +295,7 @@ class _Recorder:
     def __init__(self):
         self.calls = []
 
-    def __call__(self, title, message, priority="0"):
+    def __call__(self, title, message, priority="0", **_kw):
         self.calls.append((title, message, priority))
 
     def titles(self):
@@ -344,7 +344,9 @@ def test_scalar_bool_says_cannot_tell_for_a_non_scalar(plug):
 # --- reachability pre-flight ----------------------------------------------
 
 def test_unreachable_when_plugin_reports_offline(wd, rp):
-    assert "deviceOnline=False" in wd._plug_unreachable_reason(FakePlug(online=False))
+    reason = wd._plug_unreachable_reason(FakePlug(online=False))
+    assert "deviceOnline" in reason and "offline" in reason
+    assert "=" not in reason, "the reason reaches a Pushover, so it is words, not key=value"
 
 def test_unreachable_when_offline_arrives_as_a_string(wd):
     assert wd._plug_unreachable_reason(FakePlug(online="False")) != ""
@@ -411,7 +413,7 @@ def test_needs_help_still_fires_when_power_was_really_cut(wd, rp):
     rp.indigo.device.turnOff.side_effect = lambda _id: dev.set(False)
     rp.indigo.device.turnOn.side_effect  = None      # refuses to come back
     assert wd._power_cycle_plug() is True
-    assert "RAMSES watchdog NEEDS HELP" in wd._send_watchdog_pushover.titles()
+    assert rp.TITLE_NEEDS_HELP in wd._send_watchdog_pushover.titles()
 
 
 # --- _watchdog_tick: the 19-Sep-2026 outage, replayed ---------------------
@@ -431,13 +433,13 @@ def test_tick_does_not_count_a_cycle_whose_command_was_lost(wd, rp):
     _wire_deaf(rp, FakePlug(on=True, online=True))
     wd._watchdog_tick(time.time() - 20 * 60)
     assert wd.wd_cycles_today == 0
-    assert "RAMSES watchdog power-cycled gateway" not in wd._send_watchdog_pushover.titles()
+    assert rp.TITLE_RESTARTED not in wd._send_watchdog_pushover.titles()
 
 def test_tick_counts_and_announces_a_real_cycle(wd, rp):
     _wire_live(rp, FakePlug(on=True, online=True))
     wd._watchdog_tick(time.time() - 20 * 60)
     assert wd.wd_cycles_today == 1
-    assert "RAMSES watchdog power-cycled gateway" in wd._send_watchdog_pushover.titles()
+    assert rp.TITLE_RESTARTED in wd._send_watchdog_pushover.titles()
     assert wd.wd_no_cycle_streak == 0
 
 def test_repeated_skips_escalate_once_and_name_the_real_problem(wd, rp):
@@ -448,8 +450,8 @@ def test_repeated_skips_escalate_once_and_name_the_real_problem(wd, rp):
         wd.wd_last_cycle_ts = 0.0                       # let the spacing allow another attempt
         wd._watchdog_tick(time.time() - 60 * 60)
     titles = wd._send_watchdog_pushover.titles()
-    assert titles.count("RAMSES watchdog cannot cycle the plug") == 1
-    assert "RAMSES watchdog power-cycled gateway" not in titles
+    assert titles.count(rp.TITLE_CANNOT_RESTART) == 1
+    assert rp.TITLE_RESTARTED not in titles
     assert wd.wd_cycles_today == 0
 
 def test_a_skipped_attempt_keeps_the_normal_spacing(wd, rp):
@@ -475,6 +477,6 @@ def test_giveup_reports_the_cycles_that_really_happened(wd, rp):
     wd.wd_cycles_today  = 5
     wd.wd_last_cycle_ts = now - 20 * 60
     wd._watchdog_tick(now - 60 * 60)
-    body = [m for t, m, _p in wd._send_watchdog_pushover.calls if t == "RAMSES watchdog giving up"]
+    body = [m for t, m, _p in wd._send_watchdog_pushover.calls if t == rp.TITLE_GIVING_UP]
     assert body, "no give-up alert was sent"
-    assert "after 5 power cycle(s)" in body[0]
+    assert "five restarts today have not brought it back" in body[0]

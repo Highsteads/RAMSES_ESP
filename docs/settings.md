@@ -16,7 +16,7 @@ Open these with **Plugins → RAMSES ESP → Configure**. They apply to the whol
 | **Username (optional)** | The broker's username, if it asks for one. |
 | **Password (optional)** | The broker's password, if it asks for one. Leave it blank if the broker does not ask. |
 
-If you change the broker's address or port, the plugin reconnects as soon as you click Save.
+If you change the broker's address, port, username or password, the plugin reconnects as soon as you click Save.
 
 ### Keeping the broker details in one file
 
@@ -39,7 +39,7 @@ If neither the file nor the dialog gives a broker address, the plugin writes an 
 
 | Setting | What it does |
 |---|---|
-| **Discovered Gateway ID** | The ID of the RAMSES-ESP gateway, such as `18:123456`. Leave it empty — the plugin fills it in when it first hears the gateway. To make it look for the gateway again, clear the field, click Save, and restart the plugin. If you type an ID yourself it must be in that form, two digits, a colon and six digits. |
+| **Discovered Gateway ID** | The ID of the RAMSES-ESP gateway, such as `18:123456`. Leave it empty — the plugin fills it in when it first hears the gateway. To make it look for the gateway again, clear the field and click Save, and it starts looking straight away. If you type an ID yourself it must be in that form, two digits, a colon and six digits. |
 
 ## Gateway Power-Cycle Watchdog
 

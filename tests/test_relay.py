@@ -387,6 +387,9 @@ def test_silence_sets_the_error_once_and_recovery_clears_it(fake, rp):
     window = rp.RELAY_SILENT_MINUTES * 60
     plug._relay_listening_since -= 2 * window
     plug.relay_heard["13:123456"]["heard"] -= 2 * window
+    # The plugin was listening all that time (07-12-2026, finding 14): only time spent
+    # listening counts as the relay's silence.
+    plug._listening.note(plug._relay_listening_since, True)
     plug._publish_relay_states()
     plug._publish_relay_states()
     assert dev.errors == ["relay silent"]

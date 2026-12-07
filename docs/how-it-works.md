@@ -22,7 +22,9 @@ Nothing on this path uses the internet or Honeywell's servers, so it carries on 
 
 When the plugin connects to the broker, it listens for the gateway announcing itself. The first gateway it hears is the one it uses, and it saves the gateway's ID in the plugin's settings. If it hears a second gateway, it ignores it and says so in the Event Log.
 
-If the plugin loses its connection to the broker, it tries again every minute until the broker answers.
+If the plugin loses its connection to the broker, it tries again by itself, after a second at first and then at longer gaps of up to a minute, until the broker answers. If it has still not got back after ten minutes, it starts a fresh connection. A broker lost for five minutes sends an alert, as [Keeping the gateway running](gateway-watchdog.md) explains.
+
+If you clear **Discovered Gateway ID** in the settings, or change it, the plugin stops listening to the old gateway and looks for the new one as soon as you click Save.
 
 ## What it reads
 
@@ -47,7 +49,7 @@ When you set a zone's temperature from Indigo, the plugin sends it as a **perman
 
 A temperature is always kept between 8 °C and 35 °C. The Evohome controller will not go below about 8 °C, so the plugin does not either, which keeps Indigo showing the same figure the controller uses.
 
-The device shows the new setpoint once the controller reports it back, usually within a few minutes. Settings for several zones go out one every five seconds, so the controller is not sent a burst it can miss. Until the controller reports a setting back the plugin sends it again every 15 seconds, five times in all, and if the controller has still not reported it after five minutes the Event Log says so. Nothing is sent while the gateway is offline, because it could never arrive: the Event Log says so once for each zone.
+The device shows the new setpoint once the controller reports it back, usually within a few minutes. Settings for several zones go out one every five seconds, so the controller is not sent a burst it can miss. Until the controller reports a setting back the plugin sends it again every 15 seconds, five times in all, and if the controller has still not reported it after five minutes the Event Log says so. Nothing is sent while the gateway is offline, because it could never arrive: the Event Log says so once for each zone. Nothing is sent while the plugin has lost its broker either, and the Event Log says so once. A setting that was waiting when the broker went is reported as never sent, or given up, because of the broker, so the log does not blame Evohome for it.
 
 ## The time on readings
 

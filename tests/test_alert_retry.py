@@ -57,12 +57,14 @@ def test_delivery_clears_and_says_how_long_it_took(box):
     line = box.record("gateway", True, T0 + 180)
     assert box.pending == {}
     assert box.due(T0 + 10_000) == []
-    assert line == ("info", "Pushover sent after 3 minutes of trying: RAMSES Gateway Offline")
+    assert line == ("info", "Alert handed to the Pushover plugin after 3 minutes of trying: "
+                            "RAMSES Gateway Offline")
 
 
 def test_delivery_first_time_is_the_plain_line(box):
     _offline(box)
-    assert box.record("gateway", True, T0) == ("info", "Pushover sent: RAMSES Gateway Offline")
+    assert box.record("gateway", True, T0) == (
+        "info", "Alert handed to the Pushover plugin: RAMSES Gateway Offline")
     assert box.pending == {}
 
 
@@ -117,8 +119,8 @@ def test_restored_says_the_offline_alert_was_never_sent(box):
     box.record("gateway", False, T0, WRAPPED)
     msg = box.queue("gateway", "RAMSES Gateway Restored", "gateway is back online", "0",
                     T0 + 600, kind=ra.KIND_RESTORED)
-    assert msg["body"] == ("gateway is back online. The alert that it had gone offline, "
-                           "raised at 7:33pm, could not be sent")
+    assert msg["body"] == ("gateway is back online. The earlier alert about this, "
+                           "raised at 7:33pm, could not be sent.")
     assert box.pending["gateway"] is msg
 
 
@@ -191,7 +193,7 @@ def _logged(plug, level):
     return [c.args[0] for c in getattr(plug.logger, level).call_args_list]
 
 
-def test_plugin_retries_a_lost_offline_alert_until_it_goes(sender):
+def test_plugin_retries_a_lost_offline_alert_until_it_goes(sender, rp):
     p, clock, pushover = sender
     pushover.executeAction.side_effect = Exception(WRAPPED)
     p._send_gateway_alert("offline")
@@ -215,13 +217,14 @@ def test_plugin_retries_a_lost_offline_alert_until_it_goes(sender):
     assert pushover.executeAction.call_count == 3
     assert p.alert_outbox.pending == {}
     assert _logged(p, "info")[-1] == (
-        "[Gateway] Pushover sent after 2 minutes of trying: RAMSES Gateway Offline")
+        "[Gateway] Alert handed to the Pushover plugin after 2 minutes of trying: "
+        + rp.TITLE_GATEWAY_LOST)
     clock[0] += 600
     p._retry_alerts(clock[0])
     assert pushover.executeAction.call_count == 3  # nothing left to send
 
 
-def test_plugin_restored_alert_says_the_offline_one_was_lost(sender):
+def test_plugin_restored_alert_says_the_offline_one_was_lost(sender, rp):
     p, clock, pushover = sender
     pushover.executeAction.side_effect = Exception(WRAPPED)
     p._send_gateway_alert("offline")
@@ -229,9 +232,9 @@ def test_plugin_restored_alert_says_the_offline_one_was_lost(sender):
     clock[0] += 400
     p._send_gateway_alert("restored")
     props = pushover.executeAction.call_args.kwargs["props"]
-    assert props["msgTitle"] == "RAMSES Gateway Restored"
+    assert props["msgTitle"] == rp.TITLE_GATEWAY_BACK
     assert props["msgBody"].endswith(
-        "is back online. The alert that it had gone offline, raised at 7:33pm, could not be sent")
+        "The earlier alert about this, raised at 7:33pm, could not be sent.")
     assert p.alert_outbox.pending == {}
 
 

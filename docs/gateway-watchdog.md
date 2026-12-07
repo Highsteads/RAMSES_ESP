@@ -5,15 +5,21 @@ nav_order: 7
 
 # Keeping the gateway running
 
-While the gateway is connected, it tells the broker it is online. If it drops off the network, the broker passes on that it has gone offline. A gateway can also stay connected and still pass on nothing from the radio: when no message has arrived for 15 minutes, the plugin treats it as offline too. Every zone device shows this in its **Gateway Status**, which you can use in your own triggers, and the plugin can act on it in two ways.
+While the gateway is connected, it tells the broker it is online. If it drops off the network, the broker passes on that it has gone offline. A gateway can also stay connected and still pass on nothing from the radio: when no message has arrived for 15 minutes, the plugin treats it as offline too, and only a message from the radio ends that. The gateway rejoining the broker does not, because it says nothing about the radio. Every zone device shows this in its **Gateway Status**, which you can use in your own triggers, and the plugin can act on it in two ways.
 
-A third case is a gateway that hears the radiator valves but not the Evohome controller. The controller broadcasts every three minutes; when 15 minutes pass without a message from it, while other devices are still heard, the plugin treats the gateway as offline in the same way. The alert for this case is called **Evohome controller not heard**, with **Evohome controller heard again** when it returns, and the watchdog below acts on it too. Only a message from your own controller ends it.
+A third case is a gateway that hears the radiator valves but not the Evohome controller. The controller broadcasts every three minutes, so when 15 minutes pass without a message from it, while other devices are still heard, the plugin treats the gateway as offline in the same way. The alert for this case is called **Evohome controller not heard**, with **Evohome controller heard again** when it returns, and the watchdog below acts on it too. Only a message from your own controller ends it.
+
+The controller can also go on sending other messages while its room temperatures stop, which happened on mine for an hour, and Indigo then keeps showing each room's last temperature. When the controller is still heard but has sent no room temperatures for 20 minutes, the plugin writes a warning in the Event Log and sends a **Room temperatures have stopped arriving** alert, then **Room temperatures are arriving again** when they return. The gateway is not treated as offline for this. Radiator changes still reach the controller, so nothing is refused and the watchdog does not restart the gateway for it.
+
+The plugin's own link to the broker matters too. If the plugin cannot reach the broker for five minutes, it sends **The heating plugin has lost its MQTT broker**, and **The heating plugin has its MQTT broker back** when it reconnects. The watchdog leaves the gateway alone for this, because restarting the gateway cannot mend the plugin's own connection.
 
 ## Alerts on your phone
 
-If you have the Pushover plugin installed and enabled, the plugin sends a **RAMSES Gateway Offline** alert once the gateway has been offline for five minutes, and a **RAMSES Gateway Restored** alert when it comes back. A gateway that drops out and returns within five minutes sends nothing. There is no setting for this — it is always on when the Pushover plugin is there, and the log says so when it is not.
+If you have the Pushover plugin installed and enabled, the plugin sends an alert titled **The heating gateway is offline** once the gateway has been offline for five minutes, and one titled **The heating gateway is back** when it returns. For a gateway that is connected but passing on nothing, the first alert is titled **The heating gateway is hearing nothing**. A gateway that drops out and returns within five minutes sends nothing. With the watchdog below switched on, the offline alert also says when the gateway will be restarted, or why it may not be: its plug cannot be reached, or the day's restarts are used up. There is no setting for this — it is always on when the Pushover plugin is there, and the log says so when it is not.
 
-An alert that cannot be sent, because the internet is down or the Pushover plugin has stopped, is not lost. The plugin tries it again once a minute for up to half an hour, and writes one line in the Event Log when it first fails and one when it is sent or given up on. The same goes for the watchdog's alerts below. If the gateway comes back before the offline alert got through, the restored alert says that the offline one could not be sent, and when it was raised. Alerts still waiting are forgotten if the plugin is restarted.
+An alert that cannot be sent, because the internet is down or the Pushover plugin has stopped, is not lost. The plugin tries it again once a minute for up to half an hour, and writes one line in the Event Log when it first fails and one when it is handed over or given up on. The same goes for the watchdog's alerts below. If the gateway comes back before the offline alert got through, the alert saying it is back also says that the earlier one could not be sent, and when it was raised. Alerts still waiting are forgotten if the plugin is restarted.
+
+The plugin waits up to ten seconds for the Pushover plugin to take each alert, so a slow internet connection never holds up the heating. With no answer by then, it carries on and checks again a few seconds later. An alert still unanswered after five minutes counts as not sent and is tried again. The Event Log says an alert was **handed to the Pushover plugin** rather than sent, because the Pushover plugin does not report whether Pushover itself accepted it. If it ever reports a refusal, the alert counts as not sent.
 
 ## The power-cycle watchdog
 
@@ -27,7 +33,7 @@ If the gateway is plugged into a smart plug that Indigo can switch, the watchdog
 2. Otherwise it switches the plug off, waits for the plug to report that it is off, waits the number of seconds you set, and switches it back on. It tries up to five times to get the plug back on, checking each time that the plug reports it.
 3. If the gateway is still offline, it tries again once the same length of time has passed, up to the number of times a day you set — three to start with.
 
-A cycle only counts, and the Pushover alert saying the gateway was power-cycled is only sent, once the plug has been seen to switch. If your plug does not report whether it is on or off, the watchdog cannot check, and it goes ahead without checking.
+A restart only counts, and the alert saying the gateway was restarted is only sent, once the plug has been seen to switch. If your plug does not report whether it is on or off, the watchdog cannot check, so it goes ahead without checking and the alert says so. If the plug does not come back on, the alert is **The heating gateway may have no power** instead, and nothing claims the gateway was restarted.
 
 ### The alerts it sends
 
@@ -35,9 +41,9 @@ These go through the Pushover plugin, if you have it.
 
 | Alert | What it means |
 |---|---|
-| **RAMSES watchdog power-cycled gateway** | The plug was switched off and on again. It gives the number of cycles so far today. |
-| **RAMSES watchdog giving up** | The gateway is still offline after the most cycles a day allows. It needs looking at by hand. |
-| **RAMSES watchdog cannot cycle the plug** | The watchdog has tried as many times as a day's cycles allow without managing to switch the plug, usually because the plug is off the network too. No power has been cut. |
-| **RAMSES watchdog NEEDS HELP** | The plug did not come back on after being switched off, so the gateway may be without power. Check the plug straight away. |
+| **The heating gateway was restarted** | The plug was switched off and on again. It says how many restarts there have been today, and how many a day are allowed. |
+| **The heating gateway needs looking at** | The gateway is still offline after the most restarts a day allows. It needs looking at by hand. |
+| **The heating gateway could not be restarted** | The watchdog has tried as many times as a day's restarts allow without managing to switch the plug, usually because the plug is off the network too. No power has been cut. |
+| **The heating gateway may have no power** | The plug did not come back on after being switched off, so the gateway may be without power. Check the plug straight away. |
 
 The daily count starts again each day, and is kept if the plugin restarts.
