@@ -272,9 +272,11 @@ def test_a_damaged_record_is_warned_of_once_and_set_aside(feed, rp, monkeypatch)
     with open(path, "w", encoding="utf-8") as fh:
         fh.write("{not json")
     again, _sent2 = _restarted(rp, clock, monkeypatch)
-    assert any("could not be read" in c.args[0] for c in again.logger.warning.call_args_list)
-    assert len([c for c in again.logger.warning.call_args_list
-                if "temp_feed.json.bad" in c.args[0]]) == 1
+    record = [c.args[0] for c in again.logger.warning.call_args_list
+              if "room-temperature alert" in c.args[0] or "could not be read" in c.args[0]]
+    assert len(record) == 1
+    assert "set aside as temp_feed.json.bad" in record[0]
+    assert "Expecting property name" in record[0]
     assert not os.path.exists(path) and os.path.exists(path + ".bad")
     third, _sent3 = _restarted(rp, clock, monkeypatch)
     assert not [c for c in third.logger.warning.call_args_list
