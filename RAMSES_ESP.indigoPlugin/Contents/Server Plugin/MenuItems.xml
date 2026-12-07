@@ -22,7 +22,7 @@
     </MenuItem>
 
     <MenuItem id="menuRestoreDeletedRelays">
-        <Name>Bring Back Deleted Boiler Relays</Name>
+        <Name>Bring Back Deleted Relays</Name>
         <CallbackMethod>menuRestoreDeletedRelays</CallbackMethod>
     </MenuItem>
 

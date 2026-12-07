@@ -55,7 +55,7 @@ The relay only says when the boiler is being called for heat. The boiler's own t
 
 ## Deleting the device
 
-If you delete a relay device, it stays deleted: the plugin remembers its address and does not create it again, even after a restart. That is the way to be rid of a relay you do not want, such as a neighbour's or a hot-water relay you have no use for. **Plugins → RAMSES ESP → Bring Back Deleted Boiler Relays** undoes it, and each deleted relay is created again once it is heard, as long as your controller has been heard talking to it.
+If you delete a relay device, it stays deleted: the plugin remembers its address and does not create it again, even after a restart. That is the way to be rid of a relay you do not want, such as a neighbour's or a hot-water relay you have no use for. **Plugins → RAMSES ESP → Bring Back Deleted Relays** undoes it, and each deleted relay is created again once it is heard, as long as your controller has been heard talking to it.
 
 ## What goes in the Event Log
 

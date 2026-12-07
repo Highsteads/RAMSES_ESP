@@ -240,7 +240,7 @@ The device address is the zone index (0-11).</Label>
 	     Created automatically the first time a relay is heard on the air. Read-only:
 	     the Evohome controller decides when the relay closes, not Indigo. -->
 	<Device type="sensor" id="ramsesBoilerRelay">
-		<Name>RAMSES Boiler Relay</Name>
+		<Name>RAMSES Relay</Name>
 		<ConfigUI>
 			<Field type="checkbox" id="SupportsOnState"       defaultValue="true"  hidden="true"/>
 			<Field type="checkbox" id="SupportsSensorValue"   defaultValue="false" hidden="true"/>

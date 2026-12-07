@@ -59,6 +59,36 @@ def test_bringing_deleted_relays_back(fake):
     assert plug.pluginPrefs["ignoredRelays"] == ""
 
 
+def test_the_deleted_line_names_the_menu_item(fake):
+    plug, _devices, created = fake
+    _feed(plug, RELAY_OFF)
+    plug._publish_relay_states()
+    plug.logger = MagicMock()
+    plug.deviceDeleted(created[0])
+    said = [c.args[0] for c in plug.logger.info.call_args_list]
+    assert ("Relay 13:123456 deleted. It will not be created again. Plugins > RAMSES ESP > "
+            "Bring Back Deleted Relays undoes that.") in said
+
+
+def test_the_bring_back_lines_name_no_boiler(fake):
+    """Heating review B11: a hot-water relay can be deleted and brought back too, so the
+    lines say 'relay', with one relay or several."""
+    plug, _devices, _created = fake
+    plug.logger = MagicMock()
+    plug.menuRestoreDeletedRelays()
+    plug.ignored_relays = {"13:123456"}
+    plug.menuRestoreDeletedRelays()
+    plug.ignored_relays = {"13:654321", "13:123456", "13:111111"}
+    plug.menuRestoreDeletedRelays()
+    said = [c.args[0] for c in plug.logger.info.call_args_list]
+    assert said == [
+        "No relay has been deleted, so there is nothing to bring back.",
+        "The deleted relay 13:123456 will be created again the next time it is heard.",
+        "The deleted relays 13:111111, 13:123456 and 13:654321 will be created again the "
+        "next time each is heard.",
+    ]
+
+
 # ==========================================================================
 # Never hold mqtt_lock while stopping paho's thread
 # ==========================================================================

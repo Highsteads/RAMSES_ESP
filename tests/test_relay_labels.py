@@ -38,6 +38,15 @@ def test_the_relay_dialog_says_it_may_not_be_the_boilers():
     assert "the boiler relay, or another" in label
 
 
+def test_the_relay_type_and_its_menu_name_no_boiler():
+    """Heating review B11 (B10 audit N2): the device type and the Bring Back menu item fit a
+    hot-water relay as well as the boiler's."""
+    assert _relay().find("Name").text == "RAMSES Relay"
+    menu = ET.parse(os.path.join(SERVER_PLUGIN, "MenuItems.xml")).getroot()
+    item = menu.find(".//MenuItem[@id='menuRestoreDeletedRelays']")
+    assert item.find("Name").text == "Bring Back Deleted Relays"
+
+
 def test_every_xml_file_in_the_bundle_is_ascii():
     files = sorted(glob.glob(os.path.join(SERVER_PLUGIN, "*.xml")))
     assert files

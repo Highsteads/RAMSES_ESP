@@ -7,6 +7,12 @@ nav_order: 12
 
 The newest version is at the top.
 
+## 1.19.13 — 7 December 2026
+
+Heating deep review batch B11: wording, from the audit of 1.19.12.
+
+- The relay device type is now called **RAMSES Relay**, and the menu item **Bring Back Deleted Relays**, since a hot-water relay is handled the same way as the boiler's. The Event Log lines about deleting a relay and bringing it back say relay too, and read properly for one relay or several.
+
 ## 1.19.12 — 7 December 2026
 
 Heating deep review batch B10: labels and tests, from the audit of 1.19.11.

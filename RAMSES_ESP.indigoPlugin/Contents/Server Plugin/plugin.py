@@ -7,7 +7,7 @@
 #              message stream, and creates/updates Indigo custom devices for each zone.
 # Author:      CliveS & Claude Opus 5, Claude Opus 5.5, Claude Fable 5.2
 # Date:        07-12-2026 UK
-# Version:     1.19.12
+# Version:     1.19.13
 #
 # Release history: docs/changelog.md in the repository.
 
@@ -1309,9 +1309,8 @@ class Plugin(indigo.PluginBase):
             self._relay_heard_written.pop(dev.id, None)
             self._relay_hours.pop(dev.id, None)
             self._save_ignored_relays()
-            self.logger.info(f"Boiler relay {dev.address} deleted. It will not be created "
-                             f"again; Plugins > RAMSES ESP > Bring Back Deleted Boiler Relays "
-                             f"undoes that.")
+            self.logger.info(f"Relay {dev.address} deleted. It will not be created again. "
+                             f"Plugins > RAMSES ESP > Bring Back Deleted Relays undoes that.")
             return
         try:
             zone_idx = int(dev.address)
@@ -2984,7 +2983,8 @@ class Plugin(indigo.PluginBase):
             return
         gw = self.gateway_id.replace("-", ":")
         # Two payload bytes, the zone then 00, as ramses_rf polls 2349 (07-12-2026, heating
-        # review B9): a one-byte ask, sent until 1.19.10, may go unanswered.
+        # review B9). Until 1.19.10 it sent one byte, which ramses_rf's schema also accepts; which
+        # form the controller answers has not been seen.
         if self._publish_raw(f"RQ --- {gw} {controller} --:------ 2349 002 {zone_idx:02X}00"):
             self._last_setpoint_send = now
             self._mode_asked_at[zone_idx] = now
@@ -4827,10 +4827,10 @@ class Plugin(indigo.PluginBase):
         Until 07-12-2026 (finding 97) all twelve went out back to back the moment the broker
         connected, and the plugin counted the job done once any one had been handed over.
 
-        Whether the controller answers this ask has not been seen on a live system. ramses_rf
-        asks with two bytes, the zone and 00, where this sends the zone alone. A name the
-        controller broadcasts by itself is taken either way, and until one arrives zoneName
-        comes from the device name (deviceStartComm).
+        Whether the controller answers this ask has not been seen on a live system. Since
+        1.19.11 it carries two bytes, the zone and 00, as ramses_rf asks (one byte before).
+        A name the controller broadcasts by itself is taken either way, and until one arrives
+        zoneName comes from the device name (deviceStartComm).
         """
         with self._setpoint_tx_lock:
             self._name_asks = list(range(MAX_ZONES))
@@ -5489,11 +5489,15 @@ class Plugin(indigo.PluginBase):
             gone = sorted(self.ignored_relays)
             self.ignored_relays.clear()
         self._save_ignored_relays()
-        if gone:
-            self.logger.info(f"Deleted boiler relays {', '.join(gone)} will be created again "
-                             f"the next time each is heard.")
+        if len(gone) == 1:
+            self.logger.info(f"The deleted relay {gone[0]} will be created again the next "
+                             f"time it is heard.")
+        elif gone:
+            joined = ", ".join(gone[:-1]) + " and " + gone[-1]
+            self.logger.info(f"The deleted relays {joined} will be created again the next "
+                             f"time each is heard.")
         else:
-            self.logger.info("No boiler relay has been deleted, so there is nothing to bring back.")
+            self.logger.info("No relay has been deleted, so there is nothing to bring back.")
         return True
 
     @staticmethod
