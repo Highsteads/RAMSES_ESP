@@ -7,7 +7,7 @@
 #              message stream, and creates/updates Indigo custom devices for each zone.
 # Author:      CliveS & Claude Opus 5, Claude Opus 5.5, Claude Fable 5.2
 # Date:        07-12-2026 UK
-# Version:     1.20.0
+# Version:     1.20.1
 #
 # Release history: docs/changelog.md in the repository.
 
@@ -130,6 +130,7 @@ from ramses_zone_heat import (       # noqa: E402
     ZoneHeatRegistry,
     OPCODES as ZONE_HEAT_OPCODES,
     demand_words,
+    heater_is_on,
     proven_here,
     zone_report,
     zone_report_problem,
@@ -3647,21 +3648,21 @@ class Plugin(indigo.PluginBase):
             seen       = ts
             seen_epoch = self._ts_epoch(data.get("ts", ""))
 
-        # hvacHeaterIsOn: True when zone temp is meaningfully below setpoint.
-        # Used by HomeKit and other integrations to show the heating-active indicator.
-        # 0.3 degC hysteresis prevents rapid toggling around the setpoint.
+        # hvacHeaterIsOn follows the valves' heat demand while a figure is fresh, and falls
+        # back to "room more than 0.3 degC below setpoint" when none is (1.20.1). One rule,
+        # in ramses_zone_heat.heater_is_on, shared with the heat demand publisher.
         try:
             setpoint   = float(dev.states.get("setpointHeat", 0.0))
-            is_heating = temp_c < (setpoint - 0.3) if setpoint > SETPOINT_MIN_C else False
         except Exception:
-            is_heating = False
+            setpoint   = 0.0
+        is_heating = heater_is_on(self._zone_demand_now(zone_idx), temp_c, setpoint,
+                                  SETPOINT_MIN_C)
 
         try:
             state_updates = [
                 {"key": "temperatureInput1", "value": round(temp_c, 2),
                  "uiValue": f"{temp_c:.2f} degC"},
                 {"key": "hvacOperationMode", "value": indigo.kHvacMode.Heat},
-                {"key": "hvacHeaterIsOn",    "value": is_heating},
                 {"key": "lastSeen",         "value": ts},
                 # Only a temperature report moves this; setpoint and mode reports
                 # move lastSeen alone, which kept a frozen reading looking fresh.
@@ -3676,6 +3677,10 @@ class Plugin(indigo.PluginBase):
             # address and must not overwrite a valid stored ID with an empty string.
             if controller_id:
                 state_updates.append({"key": "zoneControllerId", "value": controller_id})
+            # Written only on a device that has the state (it exists only with
+            # ShowCoolHeatEquipmentStateUI), and only when it would change.
+            if "hvacHeaterIsOn" in dev.states and dev.states.get("hvacHeaterIsOn") != is_heating:
+                state_updates.append({"key": "hvacHeaterIsOn", "value": is_heating})
             self._write_states(dev, state_updates)
             if self.debug:
                 self.logger.debug(f"Zone {zone_idx} temp -> {temp_c:.2f}degC")
@@ -3959,10 +3964,12 @@ class Plugin(indigo.PluginBase):
         if dev is None:
             return
         try:
-            self._write_states(dev, [
-                {"key": "online",         "value": "false"},
-                {"key": "hvacHeaterIsOn", "value": False},
-            ])
+            states = [{"key": "online", "value": "false"}]
+            if "hvacHeaterIsOn" in dev.states:
+                states.append({"key": "hvacHeaterIsOn",
+                               "value": heater_is_on(DEMAND_UNKNOWN, None, None,
+                                                     SETPOINT_MIN_C, offline=True)})
+            self._write_states(dev, states)
         except Exception as exc:
             self.logger.error(f"Error setting Zone {zone_idx} offline: {exc}")
 
@@ -5081,8 +5088,19 @@ class Plugin(indigo.PluginBase):
         except Exception as exc:
             self.logger.debug(f"Could not note a window or heat demand packet: {exc}")
 
+    def _zone_demand_now(self, zone):
+        """The zone's fresh heat demand, 0 to 100, or DEMAND_UNKNOWN. The registry is read
+        under zone_heat_lock for the lookup alone; nothing else happens under it."""
+        try:
+            with self.zone_heat_lock:
+                view = self.zone_heat.zone_view(zone, time.time())
+            return int(view["demand"]) if view else DEMAND_UNKNOWN
+        except Exception:
+            return DEMAND_UNKNOWN
+
     def _publish_zone_heat_states(self):
-        """Write each zone's windowState and heatDemand, only where they have changed.
+        """Write each zone's windowState and heatDemand, only where they have changed, and
+        the Heating indicator (hvacHeaterIsOn) with them when the demand moves it (1.20.1).
 
         Readings are restored from a file with their times, so a restart puts back the
         same values rather than flipping every zone to "not known" (which would fire any
@@ -5095,6 +5113,10 @@ class Plugin(indigo.PluginBase):
         for zone in sorted(dict(self.zone_devices)):
             view = views.get(zone) or {"window": WINDOW_UNKNOWN, "demand": DEMAND_UNKNOWN}
             value = (view["window"], int(view["demand"]))
+            # Skipped while neither the window nor the demand has moved: the demand moving
+            # (a new figure, or the last one going stale) is the only thing here that can
+            # change the Heating indicator. A temperature report and the offline mark
+            # settle it themselves, through the same rule.
             if self._zone_heat_published.get(zone) == value:
                 continue
             dev = self._find_zone_device(zone)
@@ -5112,6 +5134,9 @@ class Plugin(indigo.PluginBase):
                 if first or dev.states.get("heatDemand") != value[1]:
                     states.append({"key": "heatDemand", "value": value[1],
                                    "uiValue": demand_words(value[1])})
+                want_heater = self._wanted_heater(dev, value[1])
+                if want_heater is not None and dev.states.get("hvacHeaterIsOn") != want_heater:
+                    states.append({"key": "hvacHeaterIsOn", "value": want_heater})
                 if states:
                     self._write_states(dev, states)
                 self._zone_heat_published[zone] = value
@@ -5129,6 +5154,19 @@ class Plugin(indigo.PluginBase):
                 else:
                     self._zone_heat_failed[zone] = text
                     self.logger.warning(text)
+
+    def _wanted_heater(self, dev, demand):
+        """What hvacHeaterIsOn should read for this zone device, or None when the device has
+        no such state and must not be written."""
+        if "hvacHeaterIsOn" not in dev.states:
+            return None
+        try:
+            temp = dev.states.get("temperatureInput1")
+            setpoint = dev.states.get("setpointHeat", 0.0)
+            offline = str(dev.states.get("online", "")).lower() == "false"
+            return heater_is_on(demand, temp, setpoint, SETPOINT_MIN_C, offline=offline)
+        except Exception:
+            return None
 
     def _zone_heat_state_path(self):
         """Beside the valve record: <install>/Preferences/Plugins/<bundle id>/."""

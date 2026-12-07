@@ -613,3 +613,114 @@ class TestPluginWiring:
         assert "<TriggerLabel>Window opened or closed</TriggerLabel>" in xml
         for opt in ('value="unknown"', 'value="closed"', 'value="open"'):
             assert opt in xml
+
+
+# ---------------------------------------------------------------------------
+# The Heating indicator (hvacHeaterIsOn) follows the valves' demand (1.20.1)
+# ---------------------------------------------------------------------------
+class TestHeaterRule:
+    MIN = 8.0
+
+    def test_demand_zero_is_off_even_when_cold(self):
+        assert Z.heater_is_on(0, 15.0, 21.0, self.MIN) is False
+
+    def test_demand_above_zero_is_on_even_when_warm(self):
+        assert Z.heater_is_on(1, 22.0, 21.0, self.MIN) is True
+
+    def test_unknown_demand_uses_the_temperature_rule(self):
+        assert Z.heater_is_on(Z.DEMAND_UNKNOWN, 20.0, 21.0, self.MIN) is True
+        assert Z.heater_is_on(Z.DEMAND_UNKNOWN, 20.8, 21.0, self.MIN) is False
+        assert Z.heater_is_on(Z.DEMAND_UNKNOWN, 5.0, 7.0, self.MIN) is False   # setpoint at the floor
+
+    def test_offline_is_off_whatever_the_demand(self):
+        assert Z.heater_is_on(80, 15.0, 21.0, self.MIN, offline=True) is False
+
+    def test_missing_figures_are_off(self):
+        assert Z.heater_is_on(Z.DEMAND_UNKNOWN, None, 21.0, self.MIN) is False
+        assert Z.heater_is_on(None, "x", 21.0, self.MIN) is False
+
+
+class TestHeaterWiring:
+    @pytest.fixture
+    def heated(self, wired):
+        plug, devs = wired
+        for d in devs.values():
+            d.states.update({"hvacHeaterIsOn": False, "setpointHeat": 21.0,
+                             "temperatureInput1": 15.0, "online": "true"})
+        return plug, devs
+
+    def heater_writes(self, dev):
+        return [w for w in dev.written if "hvacHeaterIsOn" in w]
+
+    def test_demand_zero_gives_off_when_cold(self, heated):
+        plug, devs = heated
+        devs[101].states["hvacHeaterIsOn"] = True
+        plug._parse_ramses_message(REC_3150_ZONE3, "ts")      # zone 3, demand 0
+        plug._publish_zone_heat_states()
+        assert devs[101].states["hvacHeaterIsOn"] is False
+
+    def test_demand_above_zero_gives_on_when_warm(self, heated):
+        plug, devs = heated
+        devs[101].states["temperatureInput1"] = 23.0
+        plug._parse_ramses_message(f"061  I --- {VALVE_A} --:------ {CTL} 3150 002 0364", "ts")
+        plug._publish_zone_heat_states()
+        assert devs[101].states["hvacHeaterIsOn"] is True
+
+    def test_unknown_demand_falls_back_to_temperature(self, heated):
+        plug, devs = heated
+        plug._publish_zone_heat_states()               # zone 4 has no demand, 15 < 20.7
+        assert devs[102].states["hvacHeaterIsOn"] is True
+
+    def test_demand_going_stale_falls_back(self, heated, monkeypatch):
+        plug, devs = heated
+        plug._parse_ramses_message(REC_3150_ZONE3, "ts")      # demand 0: off though cold
+        plug._publish_zone_heat_states()
+        assert devs[101].states["hvacHeaterIsOn"] is False
+        real = time.time
+        monkeypatch.setattr(time, "time", lambda: real() + Z.DEMAND_FRESH_SECONDS + 60)
+        plug._publish_zone_heat_states()
+        assert devs[101].states["heatDemand"] == -1
+        assert devs[101].states["hvacHeaterIsOn"] is True     # the temperature says cold
+
+    def test_a_temperature_report_does_not_override_fresh_demand(self, heated):
+        plug, devs = heated
+        plug._parse_ramses_message(REC_3150_ZONE3, "ts")      # demand 0
+        plug._publish_zone_heat_states()
+        plug._apply_temp_update(3, {"temp": 15.0, "ts": "2026-12-07T10:00:00"})
+        assert devs[101].states["hvacHeaterIsOn"] is False
+        assert not any(w.get("hvacHeaterIsOn") for w in devs[101].written)
+        plug._parse_ramses_message(f"061  I --- {VALVE_A} --:------ {CTL} 3150 002 0364", "ts")
+        plug._publish_zone_heat_states()
+        plug._apply_temp_update(3, {"temp": 25.0, "ts": "2026-12-07T10:05:00"})
+        assert devs[101].states["hvacHeaterIsOn"] is True
+
+    def test_a_temperature_report_with_unknown_demand_uses_the_temperature(self, heated):
+        plug, devs = heated
+        plug._apply_temp_update(4, {"temp": 15.0, "ts": "2026-12-07T10:00:00"})
+        assert devs[102].states["hvacHeaterIsOn"] is True
+
+    def test_offline_gives_off_and_stays_off(self, heated):
+        plug, devs = heated
+        plug._parse_ramses_message(f"061  I --- {VALVE_A} --:------ {CTL} 3150 002 0364", "ts")
+        plug._publish_zone_heat_states()
+        assert devs[101].states["hvacHeaterIsOn"] is True
+        plug._apply_offline_update(3)
+        assert devs[101].states["hvacHeaterIsOn"] is False
+        plug._publish_zone_heat_states()                      # demand still fresh: stays off
+        assert devs[101].states["hvacHeaterIsOn"] is False
+
+    def test_no_write_when_unchanged(self, heated):
+        plug, devs = heated
+        plug._publish_zone_heat_states()
+        plug._publish_zone_heat_states()
+        assert len(self.heater_writes(devs[102])) == 1
+        plug._apply_temp_update(4, {"temp": 15.0, "ts": "2026-12-07T10:00:00"})
+        assert len(self.heater_writes(devs[102])) == 1
+
+    def test_a_device_without_the_state_is_not_written(self, wired):
+        plug, devs = wired                                    # these have no hvacHeaterIsOn
+        plug._parse_ramses_message(f"061  I --- {VALVE_A} --:------ {CTL} 3150 002 0364", "ts")
+        plug._publish_zone_heat_states()
+        plug._apply_temp_update(3, {"temp": 15.0, "ts": "2026-12-07T10:00:00"})
+        plug._apply_offline_update(3)
+        assert not any("hvacHeaterIsOn" in w for d in devs.values() for w in d.written)

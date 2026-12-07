@@ -63,6 +63,8 @@ DEMAND_FRESH_SECONDS = 3600
 
 LEVEL_MAX = 200
 
+HEATER_HYSTERESIS_C = 0.3           # the temperature rule's margin below the setpoint
+
 CLOCK_SKEW_SECONDS = 60             # a saved time this far ahead of now is still believed
 
 # Where a reading came from. "valve" covers a valve or an underfloor controller telling the
@@ -348,6 +350,31 @@ class ZoneHeatRegistry:
             except (KeyError, TypeError, ValueError):
                 continue
         return loaded
+
+
+def heater_is_on(demand, temp_c, setpoint, setpoint_min, offline=False):
+    """Whether a zone's Heating indicator (hvacHeaterIsOn) reads on. The one owner of the rule.
+
+    A zone marked offline is off. A known demand (0 or more) decides alone: on exactly when
+    it is above 0, whatever the temperature. With no fresh demand figure (DEMAND_UNKNOWN, or
+    None) the old temperature rule stands: on when the room is more than 0.3 degC below a
+    setpoint above setpoint_min, and off when either figure is missing or unreadable.
+    """
+    if offline:
+        return False
+    try:
+        if demand is not None and int(demand) >= 0:
+            return int(demand) > 0
+    except (TypeError, ValueError):
+        pass
+    try:
+        temp = float(temp_c)
+        target = float(setpoint)
+        if not (math.isfinite(temp) and math.isfinite(target)):
+            return False
+        return temp < (target - HEATER_HYSTERESIS_C) if target > setpoint_min else False
+    except (TypeError, ValueError):
+        return False
 
 
 def demand_words(demand):

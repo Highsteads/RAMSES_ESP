@@ -7,6 +7,16 @@ nav_order: 12
 
 The newest version is at the top.
 
+## 1.20.1 — 7 December 2026
+
+The **Heating indicator** on each zone (the state HomeKit shows as "Heating") now follows the valves.
+
+- While a valve in the zone has reported its heat demand in the last hour, the indicator is on when the **Heat Demand (%)** is above 0 and off when it is 0, whatever the room temperature is. Before, it came on whenever the room was more than 0.3 degrees below its setpoint, even with every valve shut.
+- When no valve has reported in the last hour, the indicator falls back to the old rule, so it still works for a zone whose valves are silent.
+- A zone marked offline still reads off.
+- A temperature report no longer overwrites a demand-based reading with the temperature rule. The indicator is also brought into line when the demand changes, without waiting for the next temperature report.
+- The indicator is written only when it changes, and only on a zone device that has it.
+
 ## 1.20.0 — 7 December 2026
 
 Each zone now shows two more things its radiator valves were already telling the Evohome controller. RAMSES ESP heard both before, but used them only to tell that a valve was alive.

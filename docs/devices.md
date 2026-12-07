@@ -25,7 +25,7 @@ These are the ordinary thermostat readings, the same as any other Indigo thermos
 |---|---|
 | **Temperature** | The room temperature Evohome is using for this zone. This is what the device list shows. |
 | **Heat setpoint** | The temperature the zone is aiming for. |
-| **Heating indicator** | Comes on when the room is more than 0.3 °C below its setpoint. This is the plugin's own estimate from those two numbers, not a report from the valve. |
+| **Heating indicator** | Shows whether the zone is heating, and is what HomeKit shows as "Heating". From 1.20.1 it follows the valves: it is on when **Heat Demand (%)** is above 0 and off when it is 0, whatever the room temperature. When no valve has reported in the last hour, it falls back to the temperature: on when the room is more than 0.3 °C below its setpoint, which is the plugin's own estimate, not a report from the valve. Off when the zone is offline. |
 | **Mode** | Always **Heat**. Evohome zones only heat, so the plugin keeps them in Heat even if HomeKit or anything else asks for Off. |
 | **Battery level** | The lowest battery reading among the zone's radiator valves, once one has been reported. See [Valve health](valve-health.md). |
 
@@ -54,7 +54,9 @@ Two states come from what the zone's radiator valves tell the controller (1.20.0
 | Shown as | What it means |
 |---|---|
 | **Window** | **Open** when a valve in the zone senses an open window, **Closed** when its valves say the window is shut, and **Not known** until one has reported, or once the last report is three hours old. A valve repeats it about once an hour and whenever it changes, and the valve's window function has to be switched on at the controller for it to mean anything. If one of two valves in a zone senses an open window, the zone shows **Open**. The Event Log says when a valve senses an open window and when it no longer does. |
-| **Heat Demand (%)** | How hard the zone is asking for heat, from 0 to 100: the highest figure among the zone's valves, which each report about every twenty minutes (a figure from the protocol notes and one short listen, not a long measurement). A zone with no valve reporting takes the figure the controller sends to the zone's own relay, if it has one. Shows **unknown** until a figure arrives, and once no valve has reported in the last hour. This is not the **Heating indicator**, which still compares the temperature with the setpoint. |
+| **Heat Demand (%)** | How hard the zone is asking for heat, from 0 to 100: the highest figure among the zone's valves, which each report about every twenty minutes (a figure from the protocol notes and one short listen, not a long measurement). A zone with no valve reporting takes the figure the controller sends to the zone's own relay, if it has one. Shows **unknown** until a figure arrives, and once no valve has reported in the last hour. The **Heating indicator** follows this figure while it is fresh. |
+
+"Heating" in HomeKit now follows the valves, and falls back to the temperature when no valve has reported in the last hour.
 
 Both are built from the published protocol notes and are not yet proven. Demand reports from this house's own HR92 valves were heard during a listen, and the decode matches them. No valve has yet been heard reporting an open window, and the states have not yet been seen in a running plugin. The same goes, more so, for a zone's demand from an underfloor heating controller, or from the controller's message to a zone relay, and for a window report sent by the controller itself, none of which this house has. The Event Log says so the first time one is read.
 

@@ -2,7 +2,7 @@
 
 **See and control your Honeywell Evohome heating from Indigo, locally over radio, with no Honeywell account or cloud.**
 
-**Version:** 1.20.0 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later, a RAMSES-ESP gateway and an MQTT broker
+**Version:** 1.20.1 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later, a RAMSES-ESP gateway and an MQTT broker
 
 **[Read the full guide](https://highsteads.github.io/RAMSES_ESP/)** — setting up, what everything means, and what to do when something goes wrong.
 
@@ -58,6 +58,8 @@ If your system has one of the parts not yet proven, the plugin says so in the Ev
 The [full guide](https://highsteads.github.io/RAMSES_ESP/) goes through each step, explains every setting, and covers what to do if something does not work.
 
 ## What's new
+
+**v1.20.1** — The **Heating indicator** on each zone, which HomeKit shows as "Heating", now follows the radiator valves' heat demand: on while any valve in the zone is asking for heat, off when none is. When no valve has reported in the last hour, it falls back to the old rule, on when the room is more than 0.3 degrees below its setpoint.
 
 **v1.20.0** — Each zone now shows **Window** (Open, Closed or Not known, from the radiator valve's own window detection) and **Heat Demand (%)** (how hard the zone's valves are asking for heat). Use Indigo's Device State Changed trigger on Window to act when a window is opened or shut. Both come from radio messages the plugin already heard and used to throw away; it sends nothing new. Both are built from the documents and not yet proven: demand reports from this house's valves were heard in a listen, but no open window has been heard and the states have not yet been seen in a running plugin.
 
