@@ -184,13 +184,28 @@ def test_the_action_reports_a_bad_setpoint_as_refused(zone):
 # Finding 4: times that survive the clocks going back
 # ==========================================================================
 
-def test_a_length_in_minutes_is_counted_in_real_minutes():
+def test_a_length_in_minutes_is_counted_in_real_minutes(london):
     """Two hours from 00:30 BST on 25-Oct-2026 (the night the clocks go back) ends at
-    01:31 GMT - 121 real minutes. Adding to the wall clock gave 02:31, 181 minutes."""
+    01:31 GMT - 121 real minutes. Adding to the wall clock gave 02:31, 181 minutes.
+    Pinned to house time (07-12-2026, finding 127): on a UTC host, CI's, the old
+    wall-clock sum gave 01:31 too, so the test could not catch it coming back."""
     from plugin import Plugin
     start = datetime(2026, 10, 25, 0, 30, tzinfo=ZoneInfo("Europe/London")).timestamp()
     end = Plugin._end_after_minutes(start, 120)
     assert (end.hour, end.minute) == (1, 31)
+    assert end.fold == 1, "the second 01:31 of the night, not the first"
+    assert end.timestamp() == start + 121 * 60
+
+
+def test_a_length_in_minutes_is_counted_in_real_minutes_in_spring(london):
+    """Two hours from 00:30 GMT on 29-Mar-2026 (the night the clocks go forward) ends
+    at 03:31 BST - 121 real minutes. The wall-clock sum gave 02:31, an hour that night
+    does not have."""
+    from plugin import Plugin
+    start = datetime(2026, 3, 29, 0, 30, tzinfo=ZoneInfo("Europe/London")).timestamp()
+    end = Plugin._end_after_minutes(start, 120)
+    assert (end.hour, end.minute) == (3, 31)
+    assert end.timestamp() == start + 121 * 60
 
 
 def test_a_change_carries_its_moment_in_seconds(zone):

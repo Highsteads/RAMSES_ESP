@@ -150,7 +150,7 @@ def test_a_different_temperature_in_the_mode_report_does_not_confirm_it(zone):
 
 def test_the_mode_frame_is_stamped_with_when_it_arrived(plug):
     plug.controller_id = OURS
-    before = time.time()
+    before = time.monotonic()      # the same clock as the command's send times (07-12-2026)
     fields = ["045", "I", "---", OURS, "--:------", OURS, "2349", "013",
               "07080204FFFFFF00141C0907EA"]
     plug._parse_opcode_2349(fields, fields[8], "")

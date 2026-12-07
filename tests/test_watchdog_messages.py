@@ -218,6 +218,8 @@ def _drive_watchdog(plug, rp, monkeypatch):
 
 def _drive_broker(plug, monkeypatch):
     monkeypatch.setattr(plug, "_mqtt_connect", lambda: None)
+    # A broker of its own: with none configured there is no link to lose, and no alert.
+    plug.broker_host = "192.168.1.10"
     plug.mqtt_client, plug.mqtt_connected = MagicMock(), False
     start = time.time()
     for step in range(0, 400, 5):

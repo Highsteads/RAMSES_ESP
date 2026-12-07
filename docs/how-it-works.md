@@ -37,6 +37,10 @@ The Evohome controller broadcasts the temperature and the setpoint of every zone
 
 The plugin takes a zone's temperature, setpoint, mode and name only from messages the controller itself sends. The valves also send their own setpoint to the controller, and just after a change that is still the old one, so it is not used. Each radiator valve also sends out its own reading, but where a zone has two valves — one in the sun and one on a cold wall, say — the two can differ by a good deal, and taking both would make the zone's temperature jump about. The controller's figure is the one Evohome itself heats to.
 
+Figures no room can have are not taken as readings: a temperature below -20 °C or above 60 °C, a setpoint below 5 °C or above 35 °C, and the values RAMSES uses to mean *no reading*.
+
+The controller reports a zone's setpoint every few minutes, but its mode only when it changes. If the plugin hears a zone's new setpoint without the report of the mode that goes with it, it asks the controller for that zone's mode, at most once every ten minutes for each zone, in turn with any settings being sent.
+
 Every message a radiator valve sends, whatever it is about, tells the plugin that valve is still alive. That is what the [valve health](valve-health.md) states are built from.
 
 The plugin also listens to the boiler relay, which reports whether it is closed, and to the controller's two figures for how much heat it wants. Those make up the [Boiler Relay](boiler-relay.md) device.
@@ -47,13 +51,15 @@ The plugin also listens to the boiler relay, which reports whether it is closed,
 
 When you set a zone's temperature from Indigo, the plugin sends it as a **permanent override**. The zone keeps that temperature until something changes it, and the Evohome schedule does not change it back at the next schedule change. The plugin has no action to put a zone back on its schedule, so do that on the Evohome controller. For a temperature that should lapse by itself, use **Set Temperature for a While**: it sends a **temporary override** with an end time, and when that passes Evohome puts the zone back on its timetable. I tested that on my own controller, and its clock ran about a minute fast, so an override may end a minute early.
 
-A temperature is always kept between 8 °C and 35 °C. The Evohome controller will not go below about 8 °C, so the plugin does not either, which keeps Indigo showing the same figure the controller uses.
+A temperature is always kept between 8 °C and 35 °C. The Evohome controller will not go below about 8 °C, so the plugin does not either, which keeps Indigo showing the same figure the controller uses. Each zone can also have its own lowest and highest temperature on the controller. Evohome holds a setting outside them at the limit, the plugin counts that as its own setting, and the Event Log says so once for that zone.
 
-The device shows the new setpoint once the controller reports it back, usually within a few minutes. Settings for several zones go out one every five seconds, so the controller is not sent a burst it can miss. Until the controller reports a setting back the plugin sends it again every 15 seconds, five times in all, and if the controller has still not reported it after five minutes the Event Log says so. Nothing is sent while the gateway is offline, because it could never arrive: the Event Log says so once for each zone. Nothing is sent while the plugin has lost its broker either, and the Event Log says so once. A setting that was waiting when the broker went is reported as never sent, or given up, because of the broker, so the log does not blame Evohome for it.
+The device shows the new setpoint once the controller reports it back, usually within a few minutes. Settings for several zones go out one every five seconds, so the controller is not sent a burst it can miss. Until the controller reports a setting back the plugin sends it again every 15 seconds, five times in all, and if the controller has still not reported it after five minutes the Event Log says so. Nothing is sent while the gateway is offline, because it could never arrive: the Event Log says so once for each zone. Nothing is sent while the plugin has lost its broker either, and the Event Log says so once. A setting that was waiting when the broker went is reported as never sent, or given up, because of the broker, so the log does not blame Evohome for it. Any setting that is dropped is named in the Event Log with its room and the reason. A setting sent again before the controller has reported the last one keeps the old five minutes, but always goes out at least once. The gaps and waits are timed so that the Mac's clock being put back cannot hold the settings up.
+
+The plugin keeps a record of what it sent in the last 15 minutes in a file beside its valve record, so after a restart it still knows its own settings when the controller reports them back.
 
 ## The time on readings
 
-The gateway puts a time on every message. Until the gateway has set its own clock from the internet, those times read as 1970, so the plugin uses the Mac's time instead and says so once in the Event Log.
+The gateway puts a time on every message. Until the gateway has set its own clock from the internet, those times read as 1970, so the plugin uses the Mac's time instead and says so once in the Event Log. **Temperature Last Reported** always uses the Mac's time, taken as the message arrives, whatever the gateway's clock says.
 
 ## What goes in the log
 

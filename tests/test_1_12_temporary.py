@@ -49,7 +49,8 @@ def test_the_controllers_echo_reads_as_a_temporary_override(plug):
     rec = plug.pending_updates[7]
     assert rec["mode"] == "temporary override"
     assert rec["until"] == "2026-09-28 19:22"
-    assert rec["setpoint"] == pytest.approx(8.5)
+    # A mode report's temperature waits apart from a setpoint report's (07-12-2026).
+    assert rec["mode_setpoint"] == pytest.approx(8.5)
 
 
 def test_when_it_runs_out_the_zone_reads_as_on_its_schedule(plug):
@@ -58,7 +59,7 @@ def test_when_it_runs_out_the_zone_reads_as_on_its_schedule(plug):
     rec = plug.pending_updates[7]
     assert rec["mode"] == "schedule"
     assert rec["until"] == ""
-    assert rec["setpoint"] == pytest.approx(16.0)
+    assert rec["mode_setpoint"] == pytest.approx(16.0)
 
 
 class FakeZone:

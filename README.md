@@ -2,7 +2,7 @@
 
 **See and control your Honeywell Evohome heating from Indigo, locally over radio, with no Honeywell account or cloud.**
 
-**Version:** 1.19.4 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later, a RAMSES-ESP gateway and an MQTT broker
+**Version:** 1.19.5 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later, a RAMSES-ESP gateway and an MQTT broker
 
 **[Read the full guide](https://highsteads.github.io/RAMSES_ESP/)** — setting up, what everything means, and what to do when something goes wrong.
 
@@ -43,6 +43,8 @@ This plugin lets [Indigo](https://www.indigodomo.com) work with a **Honeywell Ev
 The [full guide](https://highsteads.github.io/RAMSES_ESP/) goes through each step, explains every setting, and covers what to do if something does not work.
 
 ## What's new
+
+**v1.19.5** — The second batch of fixes from a deep review of the heating plugins, about sending settings and reading what the controller reports. The plugin now remembers the settings it has sent across a restart, so its own settings are no longer called changes by hand, asks the controller for a zone's mode when it missed the report of a change, steps Increase and Decrease from a setting still on its way, and no longer takes missing readings or impossible figures as real. A setting that cannot be sent now says which room it was for and why.
 
 **v1.19.4** — The first batch of fixes from a deep review of the heating plugins. The plugin now rides out a lost MQTT broker without stopping, tells you when the broker or the room temperatures have gone missing for a while and again when they come back, and counts valve and boiler relay silence only while it could actually hear the radio, so one outage no longer makes every valve look dead. Every alert has been rewritten as a plain sentence.
 

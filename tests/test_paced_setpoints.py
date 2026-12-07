@@ -9,6 +9,8 @@ import pytest
 def sender(plug, rp, monkeypatch):
     clock = [1000.0]
     monkeypatch.setattr(rp.time, "time", lambda: clock[0])
+    # The queue keeps its times on time.monotonic() (07-12-2026); one clock drives both.
+    monkeypatch.setattr(rp.time, "monotonic", lambda: clock[0])
     plug.mqtt_connected = True
     plug.gateway_online = True
     plug.gateway_id = "18:123456"

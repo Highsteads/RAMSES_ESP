@@ -7,7 +7,7 @@
 #              message stream, and creates/updates Indigo custom devices for each zone.
 # Author:      CliveS & Claude Opus 5, Claude Opus 5.5, Claude Fable 5.2
 # Date:        07-12-2026 UK
-# Version:     1.19.4
+# Version:     1.19.5
 #
 # Release history: docs/changelog.md in the repository.
 
@@ -28,7 +28,7 @@ import re
 import threading
 import time
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime
 
 import os as _os
 import sys as _sys
@@ -161,6 +161,16 @@ OPCODE_ZONE_MODE       = "2349"        # zone mode / override
 # Temperature encoding
 TEMP_UNKNOWN_RAW       = 0x7FFF        # sentinel value meaning unknown / not set
 TEMP_SCALE             = 100.0         # raw int / TEMP_SCALE = degrees C
+# Every raw value RAMSES uses for "no reading" (07-12-2026, finding 74): 0x7FFF unknown,
+# 0x7EFF not available and 0x31FF N/A, as ramses_rf decodes them. Read as figures they were
+# 327.67, 325.11 and 127.99 degrees.
+TEMP_NO_READING_RAW    = (0x7FFF, 0x7EFF, 0x31FF)
+# A reported figure outside these is no reading either: no room is colder or hotter, and no
+# zone can be set outside the setpoint range. Dropped, with one debug line per zone and value.
+ROOM_TEMP_MIN_C        = -20.0
+ROOM_TEMP_MAX_C        = 60.0
+REPORTED_SETPOINT_MIN_C = 5.0
+REPORTED_SETPOINT_MAX_C = 35.0
 
 # Zone mode codes (byte 3 of 2349 payload)
 ZONE_MODE_SCHEDULE     = 0x00          # following schedule
@@ -322,6 +332,9 @@ SETPOINT_MAX_SENDS      = 5
 SETPOINT_GIVE_UP_SECONDS = 300
 SETPOINT_FORGET_SECONDS = 1800
 SETPOINT_MATCH_C        = 0.26
+# A refusal's reason in the words the Event Log uses. EvoHomeControl reads the reasons
+# themselves, so they are not changed; only "MQTT is not connected" reads badly in a sentence.
+REFUSAL_WORDS = {"MQTT is not connected": "the plugin is not connected to its MQTT broker"}
 
 # Who changed a zone (1.15.0). A setpoint or mode change the controller reports is ours
 # when this plugin sent that setpoint within the last SOURCE_WINDOW_SECONDS; a change to
@@ -333,6 +346,17 @@ SENT_HISTORY_MAX        = 6       # our recent commands kept per zone, to recogn
 SOURCE_INDIGO           = "indigo"
 SOURCE_TIMETABLE        = "timetable"
 SOURCE_MANUAL           = "manual"
+# Our recent commands are kept in this file beside the valve record (07-12-2026, findings 71,
+# 78 and 117), so the controller's report of a setting sent just before a restart is still
+# known as ours after it.
+SENT_HISTORY_FILENAME   = "sent_history.json"
+# When the controller's setpoint report shows a change no mode report explained, the zone's
+# mode is asked for (RQ 2349), at most once per zone in this long (07-12-2026, finding 19).
+MODE_ASK_EVERY_SECONDS  = 600
+# The controller answers a W 2349 at once (measured 28-09-2026). A report with our mode and
+# end time but another temperature, heard this soon after our send, is the controller holding
+# the room at its own limit rather than someone changing it (07-12-2026, finding 79).
+CLAMP_ECHO_SECONDS      = 10
 
 WD_VERIFY_SECONDS      = 8.0           # how long to wait for the plug to report the new state
 WD_VERIFY_POLL         = 0.5           # seconds between reads while waiting
@@ -435,18 +459,34 @@ class Plugin(indigo.PluginBase):
 
         # Setpoints sent but not yet reported back by the controller.
         # {zone_idx: {"sp": float, "first": ts, "last": ts, "sends": int}}; pending_lock.
+        # Their times ("queued", "first", "last", "budget_first") and _last_setpoint_send are
+        # time.monotonic(), so the Mac's clock being set back cannot stall the sends (07-12-2026,
+        # finding 72); so are the "rx" and "sp_rx" stamps of the reports judged against them.
         self.pending_setpoints     = {}
         self._setpoint_tx_lock     = threading.RLock()
         self._last_setpoint_send   = None
         # Zones already told they cannot be set during this outage, so it is said once.
         self._setpoint_refused     = set()
+        # Rooms whose refused setting from Indigo's own thermostat actions has been said, so it
+        # is said once per room until a setting gets through (07-12-2026, finding 70).
+        self._indigo_refused       = set()
         # The last setpoint this plugin sent to each zone, and when: {zone: (setpoint, ts)}.
         # Kept after confirmation, to tell our own changes from ones made by hand.
         self._sent_log             = {}
         # Our recent commands per zone, newest last (1.18.0), and the last mode report seen per
-        # zone: {zone: (mode, until, setpoint)}. Attribution is judged against these.
+        # zone: {zone: (mode, until, setpoint)}. Attribution is judged against these. The times
+        # in these two are time.time(): they are kept in a file across a restart.
         self._sent_history         = {}
         self._attr_seen            = {}
+        # Asks for a zone's mode report waiting their turn in the paced queue, and when each
+        # zone was last asked about: {zone: time.monotonic()} both (finding 19).
+        self._mode_asks            = {}
+        self._mode_asked_at        = {}
+        # The limit last said for each zone the controller holds at its own limit: {zone: (side,
+        # limit)}, so it is said once (finding 79). And report values already said to be no
+        # reading, so each is said once per zone (finding 74).
+        self._clamps_said          = {}
+        self._odd_values_said      = set()
 
         # Set here as well as in startup(): startup() returns early when paho is missing,
         # and the main loop reads this every pass.
@@ -651,6 +691,9 @@ class Plugin(indigo.PluginBase):
         # plugin was not listening to it.
         self._load_trv_state()
         self._trv_listening_since = time.time()
+        # Our settings sent in the last fifteen minutes before the restart, so the controller's
+        # report of one is not taken for a change made by hand (07-12-2026, finding 71).
+        self._load_sent_history()
         self.logger.info(
             f"RAMSES ESP ready: {restored} zone(s), broker {self.broker_host}:{self.broker_port}, "
             f"gateway {self.gateway_id or '(awaiting discovery)'}, "
@@ -671,6 +714,7 @@ class Plugin(indigo.PluginBase):
         self._stopping.set()
         self.logger.info("RAMSES ESP Plugin shutting down")
         self._save_trv_state()
+        self._save_sent_history()
         self._mqtt_disconnect()
 
     # --------------------------------------------------------------------------
@@ -815,11 +859,12 @@ class Plugin(indigo.PluginBase):
             try:
                 # Apply setpoint/mode BEFORE temp so a same-tick temperature update's
                 # hvacHeaterIsOn calc sees the new setpoint (no one-tick-stale indicator).
-                # A 2349 (mode) carries the setpoint; a 2309 is setpoint-only - never both.
-                if "mode" in data:
-                    self._apply_mode_update(zone_idx, data)
-                elif "setpoint" in data:
-                    self._apply_setpoint_update(zone_idx, data)
+                # A 2349 (mode) and a 2309 (setpoint) heard in the same pass each take their
+                # own path, in the order they were heard (07-12-2026, finding 81). Until then
+                # the 2309's temperature stood in for the 2349's, and the 2309's own
+                # confirmation step never ran.
+                for apply, report in self._zone_reports(data):
+                    apply(zone_idx, report)
                 if "temp" in data:
                     self._apply_temp_update(zone_idx, data)
                 # The broker link dropped after these readings were heard (07-12-2026): they
@@ -832,7 +877,7 @@ class Plugin(indigo.PluginBase):
 
         # Setpoints the controller has not reported back yet: resend, or give up.
         try:
-            self._retry_setpoints(time.time())
+            self._retry_setpoints(time.monotonic())
         except Exception as exc:
             self.logger.warning(f"Setpoint retry pass failed: {exc}")
 
@@ -845,6 +890,28 @@ class Plugin(indigo.PluginBase):
                 self._zone_names_requested = True
 
         self.sleep(MAIN_LOOP_SLEEP)
+
+    def _zone_reports(self, data):
+        """The mode report (2349) and setpoint report (2309) in one zone's waiting update,
+        each as a report of its own, in the order they were heard: [(apply, report)].
+
+        The 2349's temperature waits under "mode_setpoint" and is handed to the mode path
+        as its "setpoint"; the 2309's stays "setpoint" for the setpoint path. A tie, or a
+        stamp missing, puts the mode report first, as before."""
+        reports = []
+        if "mode" in data:
+            mode = {k: v for k, v in data.items()
+                    if k not in ("setpoint", "sp_rx", "mode_setpoint")}
+            if "mode_setpoint" in data:
+                mode["setpoint"] = data["mode_setpoint"]
+            reports.append((data.get("rx"), self._apply_mode_update, mode))
+        if "setpoint" in data:
+            setpoint = {k: v for k, v in data.items()
+                        if k not in ("mode", "mode_byte", "until", "rx", "mode_setpoint")}
+            reports.append((data.get("sp_rx"), self._apply_setpoint_update, setpoint))
+        if len(reports) == 2 and reports[0][0] is not None and reports[1][0] is not None:
+            reports.sort(key=lambda r: r[0])
+        return [(apply, report) for _heard, apply, report in reports]
 
     def _pass_failed(self, stage, what, exc):
         """A main-loop stage failed: warn once per distinct fault, then keep it to DEBUG.
@@ -1151,17 +1218,21 @@ class Plugin(indigo.PluginBase):
                 self.logger.warning(f"'{dev.name}' is disabled - ignoring thermostat action")
                 return
 
+            # These stay permanent settings (EvoHomeControl returns a change made by hand after
+            # its hour). Increase and Decrease step from a setting still on its way, not only
+            # from the one Evohome last reported (07-12-2026, finding 66): setpointHeat moves
+            # only on the controller's report, so three quick presses stepped once.
             if action.thermostatAction == indigo.kThermostatAction.SetHeatSetpoint:
                 new_sp = float(action.actionValue)
-                self._validate_and_publish_setpoint(dev, new_sp, "set")
+                self._indigo_setting(dev, new_sp, "set")
 
             elif action.thermostatAction == indigo.kThermostatAction.IncreaseHeatSetpoint:
-                new_sp = dev.heatSetpoint + float(action.actionValue)
-                self._validate_and_publish_setpoint(dev, new_sp, "increase")
+                new_sp = self._setpoint_on_its_way(dev) + float(action.actionValue)
+                self._indigo_setting(dev, new_sp, "increase")
 
             elif action.thermostatAction == indigo.kThermostatAction.DecreaseHeatSetpoint:
-                new_sp = dev.heatSetpoint - float(action.actionValue)
-                self._validate_and_publish_setpoint(dev, new_sp, "decrease")
+                new_sp = self._setpoint_on_its_way(dev) - float(action.actionValue)
+                self._indigo_setting(dev, new_sp, "decrease")
 
             elif action.thermostatAction == indigo.kThermostatAction.SetHvacMode:
                 # Evohome zones are heat-only — ignore Off/Cool requests and lock to Heat.
@@ -1203,12 +1274,45 @@ class Plugin(indigo.PluginBase):
         except Exception as exc:
             self.logger.error(f"Error in actionControlThermostat for '{dev.name}': {exc}")
 
-    def _validate_and_publish_setpoint(self, dev, setpoint_c, action_str, until=None):
+    def _setpoint_on_its_way(self, dev):
+        """The setting a step starts from: one still on its way to Evohome for this zone,
+        else the one Evohome last reported."""
+        try:
+            zone_idx = int(dev.address)
+        except (TypeError, ValueError):
+            return dev.heatSetpoint
+        with self.pending_lock:
+            rec = self.pending_setpoints.get(zone_idx)
+            if rec:
+                return rec["sp"]
+        return dev.heatSetpoint
+
+    def _indigo_setting(self, dev, setpoint_c, action_str):
+        """A setting from Indigo's own thermostat actions (the client, the Home app, an
+        action group, EvoHomeControl's permanent settings). Indigo gives such an action no
+        way to hand back a refusal, so one is said here, as a WARNING naming the room, the
+        temperature and the reason, once per room until a setting gets through (07-12-2026,
+        finding 70). A refused setting is never recorded as sent."""
+        ok, reason = self._validate_and_publish_setpoint(dev, setpoint_c, action_str,
+                                                         say_refusal=False)
+        if ok:
+            return
+        text = (f"'{dev.name}' was not set to {round(float(setpoint_c), 1):g} degrees, because "
+                f"{REFUSAL_WORDS.get(reason, reason)}. Nothing was sent to Evohome.")
+        if dev.id in self._indigo_refused:
+            self.logger.debug(text)
+            return
+        self._indigo_refused.add(dev.id)
+        self.logger.warning(text)
+
+    def _validate_and_publish_setpoint(self, dev, setpoint_c, action_str, until=None,
+                                       say_refusal=True):
         """
         Clamp setpoint to valid range and publish a W 2349 permanent override.
 
         Returns (True, "") once the command is accepted for paced delivery, or (False, reason)
         when it was refused and never sent (1.18.0), so a caller can tell the two apart.
+        With say_refusal False the caller says a refusal itself, and this logs it at DEBUG.
 
         setpointHeat is NOT written here. Until 1.11.0 it was written the moment the
         command left, so a command lost on the radio - or sent while the gateway was
@@ -1216,19 +1320,11 @@ class Plugin(indigo.PluginBase):
         decides whether to send by it) believed it. The state now changes only when the
         controller reports the new value; _retry_setpoints resends meanwhile.
         """
-        with self.pending_lock:
-            gateway_online = self.gateway_online
-            gateway_deaf   = self.gateway_deaf
-            deaf_reason    = self._deaf_reason
-        if gateway_online is False or gateway_deaf:
+        # The same words as the paced queue uses when it is held, so the two cannot drift.
+        why = self._gateway_unusable()
+        if why:
             zone_key = dev.id
-            if gateway_online is False:
-                why = "the gateway is offline"
-            elif deaf_reason == DEAF_CONTROLLER:
-                why = "the gateway is not hearing the Evohome controller"
-            else:
-                why = "the gateway is passing on no radio messages"
-            if zone_key not in self._setpoint_refused:
+            if say_refusal and zone_key not in self._setpoint_refused:
                 self._setpoint_refused.add(zone_key)
                 self.logger.error(
                     f"Cannot {action_str} setpoint for '{dev.name}' - {why}, so Evohome "
@@ -1245,13 +1341,13 @@ class Plugin(indigo.PluginBase):
             self._say_refusal(
                 "mqtt",
                 f"Cannot {action_str} setpoint for '{dev.name}' - the plugin is not connected "
-                f"to its MQTT broker")
+                f"to its MQTT broker", say=say_refusal)
             return False, "MQTT is not connected"
         if not self.gateway_id:
             self._say_refusal(
                 "nogateway",
                 f"Cannot {action_str} setpoint for '{dev.name}' - the gateway has not been "
-                f"found yet")
+                f"found yet", say=say_refusal)
             return False, "the gateway has not been found yet"
 
         setpoint_c = round(max(SETPOINT_MIN_C, min(float(setpoint_c), SETPOINT_MAX_C)), 2)
@@ -1260,6 +1356,7 @@ class Plugin(indigo.PluginBase):
         if not accepted:
             return False, "the command could not be queued for the gateway"
         self._refusals_said.clear()
+        self._indigo_refused.clear()
 
         # Debug only: the EvoHome script already logs the room action at INFO level.
         # Suppress at INFO to keep the Indigo event log clean during normal operation.
@@ -1268,9 +1365,10 @@ class Plugin(indigo.PluginBase):
         )
         return True, ""
 
-    def _say_refusal(self, kind, text):
-        """A refused setting: a WARNING the first time in a spell, DEBUG after that."""
-        if kind in self._refusals_said:
+    def _say_refusal(self, kind, text, say=True):
+        """A refused setting: a WARNING the first time in a spell, DEBUG after that. With
+        say False the caller says it, so it is DEBUG here and does not count."""
+        if not say or kind in self._refusals_said:
             self.logger.debug(text)
             return
         self._refusals_said.add(kind)
@@ -1294,6 +1392,9 @@ class Plugin(indigo.PluginBase):
         Returns {"accepted": bool, "reason": str} (1.18.0). executeAction hands that back
         to a caller that waits, so EvoHomeControl can tell a refused command from a sent
         one; "accepted" means queued for paced delivery, not that the controller took it.
+        An error inside it is answered the same way, as a refusal whose reason begins
+        "RAMSES ESP hit an error: ", with the room named in the Event Log (07-12-2026,
+        finding 69). It never reaches the caller as an exception.
         """
         def refused(reason):
             return {"accepted": False, "reason": reason}
@@ -1303,39 +1404,48 @@ class Plugin(indigo.PluginBase):
             except Exception:
                 self.logger.error("Set Temporary Setpoint: no zone device given")
                 return refused("no zone device was given")
-        props = plugin_action.props or {}
         try:
-            setpoint_c = float(str(props.get("setpoint", "")).strip())
-        except (ValueError, TypeError):
-            self.logger.error(f"Set Temporary Setpoint for '{dev.name}': the setpoint "
-                              f"'{props.get('setpoint', '')}' is not a number")
-            return refused("the setpoint is not a number")
-        # An end time ("YYYY-MM-DD HH:MM") wins over a length (1.15.0). PROVEN LIVE
-        # 29-09-2026: the controller accepts an end weeks or months ahead (14 Oct and
-        # 1 June 2027 were both echoed back unchanged), which lets a seasonal hold run
-        # out by itself on the day heating is due back.
-        end_text = str(props.get("until", "") or "").strip()
-        if end_text:
+            props = plugin_action.props or {}
             try:
-                until = datetime.strptime(end_text[:16], "%Y-%m-%d %H:%M")
-            except ValueError:
-                self.logger.error(f"Set Temporary Setpoint for '{dev.name}': the end time "
-                                  f"'{end_text}' is not YYYY-MM-DD HH:MM")
-                return refused("the end time is not YYYY-MM-DD HH:MM")
-            now = datetime.now()
-            if not now < until <= now + timedelta(days=TEMP_OVERRIDE_MAX_DAYS):
-                self.logger.error(f"Set Temporary Setpoint for '{dev.name}': the end time "
-                                  f"{end_text} must be in the next {TEMP_OVERRIDE_MAX_DAYS} days")
-                return refused(f"the end time must be in the next {TEMP_OVERRIDE_MAX_DAYS} days")
-        else:
-            try:
-                minutes = int(float(str(props.get("minutes", TEMP_OVERRIDE_DEFAULT_MINUTES)).strip()))
+                setpoint_c = float(str(props.get("setpoint", "")).strip())
             except (ValueError, TypeError):
-                minutes = TEMP_OVERRIDE_DEFAULT_MINUTES
-            minutes = max(TEMP_OVERRIDE_MIN_MINUTES, min(minutes, TEMP_OVERRIDE_MAX_MINUTES))
-            until = self._end_after_minutes(time.time(), minutes)
-        ok, reason = self._validate_and_publish_setpoint(dev, setpoint_c, "set", until=until)
-        return {"accepted": bool(ok), "reason": reason}
+                self.logger.error(f"Set Temporary Setpoint for '{dev.name}': the setpoint "
+                                  f"'{props.get('setpoint', '')}' is not a number")
+                return refused("the setpoint is not a number")
+            # An end time ("YYYY-MM-DD HH:MM") wins over a length (1.15.0). PROVEN LIVE
+            # 29-09-2026: the controller accepts an end weeks or months ahead (14 Oct and
+            # 1 June 2027 were both echoed back unchanged), which lets a seasonal hold run
+            # out by itself on the day heating is due back.
+            end_text = str(props.get("until", "") or "").strip()
+            if end_text:
+                try:
+                    until = datetime.strptime(end_text[:16], "%Y-%m-%d %H:%M")
+                except ValueError:
+                    self.logger.error(f"Set Temporary Setpoint for '{dev.name}': the end time "
+                                      f"'{end_text}' is not YYYY-MM-DD HH:MM")
+                    return refused("the end time is not YYYY-MM-DD HH:MM")
+                # Checked as real moments (07-12-2026, finding 73): in the hour the clocks
+                # go back, a wall-clock end names the coming one of its two moments.
+                now_epoch = time.time()
+                until = self._coming_wall_time(until, now_epoch)
+                if not (now_epoch < until.timestamp()
+                        <= now_epoch + TEMP_OVERRIDE_MAX_DAYS * 86400):
+                    self.logger.error(f"Set Temporary Setpoint for '{dev.name}': the end time "
+                                      f"{end_text} must be in the next {TEMP_OVERRIDE_MAX_DAYS} days")
+                    return refused(f"the end time must be in the next {TEMP_OVERRIDE_MAX_DAYS} days")
+            else:
+                try:
+                    minutes = int(float(str(props.get("minutes", TEMP_OVERRIDE_DEFAULT_MINUTES)).strip()))
+                except (ValueError, TypeError):
+                    minutes = TEMP_OVERRIDE_DEFAULT_MINUTES
+                minutes = max(TEMP_OVERRIDE_MIN_MINUTES, min(minutes, TEMP_OVERRIDE_MAX_MINUTES))
+                until = self._end_after_minutes(time.time(), minutes)
+            ok, reason = self._validate_and_publish_setpoint(dev, setpoint_c, "set", until=until)
+            return {"accepted": bool(ok), "reason": reason}
+        except Exception as exc:
+            self.logger.error(f"Set Temporary Setpoint for '{getattr(dev, 'name', 'a zone')}' "
+                              f"hit an error, so nothing was sent: {exc}")
+            return refused(f"RAMSES ESP hit an error: {exc}")
 
     @staticmethod
     def _end_after_minutes(now_epoch, minutes):
@@ -1344,9 +1454,24 @@ class Plugin(indigo.PluginBase):
 
         Counted in real seconds and only then turned into house time (1.18.0). Adding
         minutes to the wall clock instead gave a two-hour setting started at 00:30 on the
-        night the clocks go back 181 minutes, and 61 on the night they go forward."""
+        night the clocks go back 181 minutes, and 61 on the night they go forward.
+
+        An end in the hour the clocks go back carries fold=1 when it is the second of that
+        hour's two readings, so .timestamp() gives the real moment, and the plugin's own
+        checks compare it that way (07-12-2026, finding 73). The radio frame has no room for
+        it: the controller is sent the wall-clock reading alone."""
         end = (int(now_epoch // 60) + minutes + 1) * 60
         return datetime.fromtimestamp(end)
+
+    @staticmethod
+    def _coming_wall_time(when, now_epoch):
+        """The coming moment a local wall-clock reading names. On the night the clocks go
+        back each reading in that hour happens twice; once the first has passed, the second
+        is the one meant (07-12-2026, finding 73). Every other reading names one moment."""
+        first, second = when.replace(fold=0), when.replace(fold=1)
+        if first.timestamp() <= now_epoch < second.timestamp():
+            return second
+        return first
 
     # --------------------------------------------------------------------------
     # Evohome timetables (1.13.0)
@@ -1745,7 +1870,7 @@ class Plugin(indigo.PluginBase):
                 self._link_said.add("start")
                 self.logger.error(line)
 
-    def _wait_for_first_connect(self, now=None, pause=time.sleep):
+    def _wait_for_first_connect(self, now=None, pause=None):
         """True when the broker is connected. In the first MQTT_START_GRACE_SECONDS after
         the first connection was started, wait for it: EvoHomeControl sends its first
         settings within a tenth of a second of this plugin saying it is ready, and until
@@ -1753,7 +1878,10 @@ class Plugin(indigo.PluginBase):
         connection. The wait is measured from the start of the connection, not from each
         call, so a broker that is down costs every caller together at most the grace.
         From 1.19.3 startup() starts that clock when it logs "ready", so the wait also
-        covers the 2 s before runConcurrentThread opens the connection."""
+        covers the 2 s before runConcurrentThread opens the connection.
+
+        time.sleep is looked up when the wait runs, not when the method is defined, so a
+        test of a setting's own path can stand in for it (07-12-2026, finding 122)."""
         if self.mqtt_connected:
             return True
         started = getattr(self, "_first_connect_started", None)
@@ -1761,6 +1889,7 @@ class Plugin(indigo.PluginBase):
             return False
         deadline = started + MQTT_START_GRACE_SECONDS
         clock = time.time if now is None else now
+        pause = time.sleep if pause is None else pause
         while not self.mqtt_connected and clock() < deadline:
             pause(0.05)
         return bool(self.mqtt_connected)
@@ -2202,10 +2331,17 @@ class Plugin(indigo.PluginBase):
     def _queue_setpoint(self, zone_idx, setpoint_c, until=None):
         """Accept the latest intent per zone; the worker spaces physical sends.
 
-        A repeated renewal of an unconfirmed timed target keeps its original command
-        and deadline. Otherwise a five-minute control cycle can erase every failure.
+        A renewal of an unconfirmed command at the same temperature (a new end time, as
+        EvoHomeControl sends each hour) keeps the old command's give-up clock, so a
+        five-minute control cycle cannot wipe out every failure. It is still sent at least
+        once before that clock can give it up (07-12-2026, findings 67 and 110): a renewal
+        arriving as the clock ran out was given up unsent, and the caller was told it
+        "could not be queued for the gateway".
+
+        The times are time.monotonic(). If sending raises, the zone's earlier intent is put
+        back and the error goes to the caller, which answers it as a refusal (finding 69).
         """
-        now = time.time()
+        now = time.monotonic()
         with self._setpoint_tx_lock:
             with self.pending_lock:
                 old = self.pending_setpoints.get(zone_idx)
@@ -2217,7 +2353,15 @@ class Plugin(indigo.PluginBase):
                     "sp": setpoint_c, "until": until, "first": None, "last": None,
                     "sends": min(old["sends"], SETPOINT_MAX_SENDS - 1) if same else 0, "sp_ok": False, "queued": now,
                     "budget_first": budget_first}
-            self._retry_setpoints(now)
+            try:
+                self._retry_setpoints(now)
+            except Exception:
+                with self.pending_lock:
+                    if old is None:
+                        self.pending_setpoints.pop(zone_idx, None)
+                    else:
+                        self.pending_setpoints[zone_idx] = old
+                raise
             # A failed immediate publish removes the record and returns a refusal.
             with self.pending_lock:
                 return zone_idx in self.pending_setpoints
@@ -2227,12 +2371,18 @@ class Plugin(indigo.PluginBase):
         the zone replaces the old one; a repeat of the same value counts as a resend.
         A temporary override keeps its end time, so a resend is the same command.
         The sent log keeps the whole command (1.17.0), so a change at the same
-        temperature but a different mode or end time is not mistaken for ours."""
-        self._sent_log[zone_idx] = (setpoint_c, now, until)
+        temperature but a different mode or end time is not mistaken for ours.
+
+        `now` is time.monotonic(), for the pending record. The sent log and history are
+        stamped with time.time() and saved to a file at once, so the controller's report of
+        this command is still known as ours after a restart (07-12-2026, finding 71)."""
+        wall = time.time()
+        self._sent_log[zone_idx] = (setpoint_c, wall, until)
         recent = [c for c in self._sent_history.get(zone_idx, [])
-                  if now - c[1] <= SOURCE_WINDOW_SECONDS]
-        recent.append((setpoint_c, now, until))
+                  if wall - c[1] <= SOURCE_WINDOW_SECONDS]
+        recent.append((setpoint_c, wall, until))
         self._sent_history[zone_idx] = recent[-SENT_HISTORY_MAX:]
+        self._save_sent_history()
         with self.pending_lock:
             rec = self.pending_setpoints.get(zone_idx)
             if rec and abs(rec["sp"] - setpoint_c) < 0.01 and rec.get("until") == until:
@@ -2312,9 +2462,12 @@ class Plugin(indigo.PluginBase):
             self._send_next_setpoint(now)
 
     def _send_next_setpoint(self, now):
+        """One paced send, `now` being time.monotonic(): the oldest waiting setting first,
+        then resends, then an ask for a zone's mode report (finding 19)."""
         with self.pending_lock:
             items = {z: dict(r) for z, r in self.pending_setpoints.items()}
-            usable = self.gateway_online is not False and not self.gateway_deaf
+        held = self._gateway_unusable()
+        wall = time.time()
         ready = []
         for zone_idx, rec in items.items():
             first = rec.get("first")
@@ -2330,21 +2483,19 @@ class Plugin(indigo.PluginBase):
             # carried-over give-up clock, or a renewal is dropped before it is ever sent.
             queued_expired = (first is None
                               and now - rec.get("queued", now) >= SETPOINT_QUEUE_MAX_SECONDS)
-            expired = rec.get("until") is not None and rec["until"] <= datetime.now()
+            # The end time is compared as a real moment (07-12-2026, finding 73). As wall-clock
+            # readings, a setting ending in the hour the clocks go back looked finished an hour
+            # early, and was dropped before it was even sent.
+            expired = rec.get("until") is not None and rec["until"].timestamp() <= wall
             if queued_expired or expired or age >= SETPOINT_FORGET_SECONDS:
                 with self.pending_lock:
                     self.pending_setpoints.pop(zone_idx, None)
-                if queued_expired and not self.mqtt_connected:
-                    # Say why, and name the room (07-12-2026, finding 64): the old line
-                    # read as if Evohome had ignored a command that never left.
-                    self.logger.warning(
-                        f"The setting of {rec['sp']:.1f} degrees for '{dev.name}' was never "
-                        f"sent, because the plugin had no connection to its MQTT broker.")
-                else:
-                    self.logger.warning(
-                        f"Zone {zone_idx}: waiting setpoint expired without confirmation")
+                self._say_setting_dropped(dev, rec, queued_expired, expired, age, held)
                 continue
-            if budget_first is not None and age >= SETPOINT_GIVE_UP_SECONDS:
+            # Given up only once this very command has gone out at least once (findings 67
+            # and 110): a renewal carries the old give-up clock, and one arriving as that
+            # clock ran out was given up before it was sent.
+            if budget_first is not None and first is not None and age >= SETPOINT_GIVE_UP_SECONDS:
                 with self.pending_lock:
                     self.pending_setpoints.pop(zone_idx, None)
                 dev = self._find_zone_device(zone_idx)
@@ -2363,12 +2514,16 @@ class Plugin(indigo.PluginBase):
             if rec["sends"] < SETPOINT_MAX_SENDS and (
                     first is None or now - rec["last"] >= SETPOINT_RESEND_SECONDS):
                 ready.append((rec["sends"] > 0, rec.get("last") or rec.get("queued", 0), zone_idx, rec))
-        if not usable or not self.mqtt_connected or not ready:
+        asks = self._waiting_mode_asks(now)
+        if held or not self.mqtt_connected or not (ready or asks):
             return
         # The main loop runs every MAIN_LOOP_SLEEP seconds, so allow a second of slack:
         # a strict 5 s test against a 5 s loop skips every other pass and doubles the gap.
         if (self._last_setpoint_send is not None
                 and now - self._last_setpoint_send < SETPOINT_SEND_GAP_SECONDS - 1):
+            return
+        if not ready:
+            self._send_mode_ask(asks[0], now)
             return
         _, _, zone_idx, rec = min(ready)
         if self._publish_setpoint(zone_idx, rec["sp"], rec.get("until")):
@@ -2380,6 +2535,102 @@ class Plugin(indigo.PluginBase):
             with self.pending_lock:
                 self.pending_setpoints.pop(zone_idx, None)
             self.logger.warning(f"Zone {zone_idx}: queued setpoint could not be sent")
+
+    def _gateway_unusable(self):
+        """Why the gateway cannot carry a setting now, in words, or "" when it can."""
+        with self.pending_lock:
+            gateway_online = self.gateway_online
+            gateway_deaf   = self.gateway_deaf
+            deaf_reason    = self._deaf_reason
+        if gateway_online is False:
+            return "the gateway is offline"
+        if gateway_deaf:
+            if deaf_reason == DEAF_CONTROLLER:
+                return "the gateway is not hearing the Evohome controller"
+            return "the gateway is passing on no radio messages"
+        return ""
+
+    @staticmethod
+    def _end_words(until):
+        """An end time as a person says it: "2:02pm", with the date when it is not today."""
+        words = timetable.clock(until.hour * 60 + until.minute)
+        if until.date() != datetime.fromtimestamp(time.time()).date():
+            words += f" on {until.day} {until.strftime('%B')}"
+        return words
+
+    def _say_setting_dropped(self, dev, rec, never_sent, ran_out, age, held):
+        """Say why a waiting setting was dropped, naming the room (07-12-2026, finding 68).
+        One line, "waiting setpoint expired without confirmation" by zone number, covered
+        three causes, and read as if Evohome had ignored a setting that never left."""
+        setting = f"the setting of {rec['sp']:.1f} degrees for '{dev.name}'"
+        if not self.mqtt_connected:
+            why = "the plugin had no connection to its MQTT broker"
+        else:
+            why = held
+        if never_sent:
+            if why:
+                line = f"{setting} was never sent, because {why}."
+            else:
+                line = (f"{setting} was never sent in the "
+                        f"{duration_words(SETPOINT_QUEUE_MAX_SECONDS)} it waited for its turn.")
+        elif ran_out and rec.get("first") is None:
+            line = (f"{setting} was never sent before its end time of "
+                    f"{self._end_words(rec['until'])} passed"
+                    + (f", because {why}." if why else "."))
+        elif ran_out:
+            line = (f"Evohome did not confirm {setting} before its end time of "
+                    f"{self._end_words(rec['until'])} passed, so it was dropped.")
+        else:
+            line = (f"Evohome did not confirm {setting} in {duration_words(age)}, "
+                    f"so it was dropped.")
+        self.logger.warning(line[0].upper() + line[1:])
+
+    # --------------------------------------------------------------------------
+    # Asking for a zone's mode report (07-12-2026, finding 19)
+    # --------------------------------------------------------------------------
+
+    def _ask_zone_mode(self, zone_idx):
+        """Ask for a zone's mode report (RQ 2349) when its setpoint report shows a change
+        no mode report explained. The ask waits in the paced queue behind any settings, and
+        a zone is asked about at most once in MODE_ASK_EVERY_SECONDS. True when queued."""
+        now = time.monotonic()
+        with self._setpoint_tx_lock:
+            last = self._mode_asked_at.get(zone_idx)
+            if zone_idx in self._mode_asks or (
+                    last is not None and now - last < MODE_ASK_EVERY_SECONDS):
+                return False
+            self._mode_asks[zone_idx] = now
+        return True
+
+    def _cancel_mode_ask(self, zone_idx):
+        """A mode report for the zone has arrived, so an ask still waiting is not needed."""
+        with self._setpoint_tx_lock:
+            self._mode_asks.pop(zone_idx, None)
+
+    def _waiting_mode_asks(self, now):
+        """Zones whose mode report is to be asked for, oldest first. Caller holds
+        _setpoint_tx_lock. An ask that could not go out for SETPOINT_QUEUE_MAX_SECONDS
+        (gateway or broker down) is dropped; it does not count against the zone's limit."""
+        for zone_idx, queued in list(self._mode_asks.items()):
+            if now - queued >= SETPOINT_QUEUE_MAX_SECONDS:
+                del self._mode_asks[zone_idx]
+                self.logger.debug(f"Zone {zone_idx}: the ask for its zone mode was dropped unsent")
+        return sorted(self._mode_asks, key=self._mode_asks.get)
+
+    def _send_mode_ask(self, zone_idx, now):
+        """Send one ask for a zone's mode report. Caller holds _setpoint_tx_lock."""
+        self._mode_asks.pop(zone_idx, None)
+        controller = self.controller_id or ""
+        if not controller.startswith("01:") or not self.gateway_id:
+            return
+        gw = self.gateway_id.replace("-", ":")
+        if self._publish_raw(f"RQ --- {gw} {controller} --:------ 2349 001 {zone_idx:02X}"):
+            self._last_setpoint_send = now
+            self._mode_asked_at[zone_idx] = now
+            self.logger.debug(f"Zone {zone_idx}: asked the controller for its zone mode, as "
+                              f"its setpoint changed with no mode report")
+        else:
+            self.logger.debug(f"Zone {zone_idx}: the ask for its zone mode could not be sent")
 
     def _set_gateway_id(self, gw_id):
         """Store gateway ID and queue persist to prefs (done by main thread). Subscribe to rx."""
@@ -2581,7 +2832,8 @@ class Plugin(indigo.PluginBase):
             byte_offset:  byte index (0-based) of the 2-byte temperature value
 
         Returns:
-            float temperature in degrees C, or None if payload too short or value unknown (0x7FFF)
+            float temperature in degrees C, or None if payload too short or the value is one
+            of RAMSES's "no reading" values (TEMP_NO_READING_RAW: 0x7FFF, 0x7EFF, 0x31FF)
         """
         hex_start = byte_offset * 2
         if len(payload_hex) < hex_start + 4:
@@ -2590,7 +2842,7 @@ class Plugin(indigo.PluginBase):
         raw_hex = payload_hex[hex_start : hex_start + 4]
         raw_int = int(raw_hex, 16)
 
-        if raw_int == TEMP_UNKNOWN_RAW:
+        if raw_int in TEMP_NO_READING_RAW:
             return None
 
         # Convert to signed 16-bit
@@ -2598,6 +2850,21 @@ class Plugin(indigo.PluginBase):
             raw_int -= 0x10000
 
         return raw_int / TEMP_SCALE
+
+    def _plausible(self, what, zone_idx, value, low, high):
+        """True when a reported figure is one a zone can have. One that is not is no
+        reading, and is said once per zone and value at DEBUG, so a new sentinel shows up
+        without filling the log (07-12-2026, finding 74)."""
+        if low <= value <= high:
+            return True
+        key = (what, zone_idx, value)
+        if key not in self._odd_values_said:
+            if len(self._odd_values_said) > 500:
+                self._odd_values_said.clear()
+            self._odd_values_said.add(key)
+            self.logger.debug(f"{what}: Zone {zone_idx} reported {value:.2f} degC, which no "
+                              f"zone can have, so it was not taken as a reading")
+        return False
 
     def _extract_controller_id(self, fields):
         """
@@ -2649,17 +2916,23 @@ class Plugin(indigo.PluginBase):
 
             if temp_c is None:
                 continue
+            if not self._plausible("30C9", zone_idx, temp_c, ROOM_TEMP_MIN_C, ROOM_TEMP_MAX_C):
+                continue
 
             if self.debug:
                 self.logger.debug(f"30C9: Zone {zone_idx} = {temp_c:.2f}degC")
 
             # A real room temperature from our controller: the feed _check_temp_feed watches.
-            self._last_ctl_temp_time = time.time()
+            heard_at = time.time()
+            self._last_ctl_temp_time = heard_at
             with self.pending_lock:
                 update = self._fresh_pending(zone_idx)
                 update["temp"]          = temp_c
                 update["controller_id"] = controller_id
                 update["ts"]            = ts
+                # When the Mac heard it, for temperatureSeen (07-12-2026, finding 80): the
+                # gateway's clock adds nothing and may be wrong.
+                update["temp_rx"]       = heard_at
 
     def _parse_opcode_2309(self, fields, payload_hex, ts):
         """
@@ -2688,6 +2961,9 @@ class Plugin(indigo.PluginBase):
 
             if setpoint_c is None:
                 continue
+            if not self._plausible("2309", zone_idx, setpoint_c,
+                                   REPORTED_SETPOINT_MIN_C, REPORTED_SETPOINT_MAX_C):
+                continue
 
             if self.debug:
                 self.logger.debug(f"2309: Zone {zone_idx} setpoint = {setpoint_c:.2f}degC")
@@ -2697,7 +2973,7 @@ class Plugin(indigo.PluginBase):
                 update["setpoint"]      = setpoint_c
                 update["controller_id"] = controller_id
                 update["ts"]            = ts
-                update["sp_rx"]         = time.time()
+                update["sp_rx"]         = time.monotonic()
 
     def _parse_opcode_2349(self, fields, payload_hex, ts):
         """
@@ -2718,6 +2994,9 @@ class Plugin(indigo.PluginBase):
         if zone_idx >= MAX_ZONES:
             return   # domain code (0xF9/FA/FC etc.), not a real zone — never auto-create
         setpoint_c = self._parse_temp_bytes(payload_hex, 1)
+        if setpoint_c is not None and not self._plausible(
+                "2349", zone_idx, setpoint_c, REPORTED_SETPOINT_MIN_C, REPORTED_SETPOINT_MAX_C):
+            setpoint_c = None       # the mode still counts; the figure is no reading
         mode_byte  = int(payload_hex[6:8], 16)    # byte 3 = hex chars 6-7
 
         mode_str = ZONE_MODE_NAMES.get(mode_byte, f"mode 0x{mode_byte:02X}")
@@ -2735,14 +3014,17 @@ class Plugin(indigo.PluginBase):
             update = self._fresh_pending(zone_idx)
             # Only carry setpoint when it is KNOWN. An unknown setpoint (raw 0x7FFF) must not
             # clobber a valid setpointHeat with 0.0 — _apply_mode_update skips it when absent.
+            # Kept apart from a 2309's "setpoint" in the same pass (finding 81); a newer mode
+            # report with no figure drops an older one's, so the two cannot be mixed.
+            update.pop("mode_setpoint", None)
             if setpoint_c is not None:
-                update["setpoint"] = setpoint_c
+                update["mode_setpoint"] = setpoint_c
             update["mode"]          = mode_str
             update["mode_byte"]     = mode_byte
             update["until"]         = until_str
             update["controller_id"] = controller_id
             update["ts"]            = ts
-            update["rx"]            = time.time()
+            update["rx"]            = time.monotonic()
 
     def _fresh_pending(self, zone_idx):
         """The zone's waiting update, for a reading just heard from our controller.
@@ -2783,6 +3065,8 @@ class Plugin(indigo.PluginBase):
 
         try:
             zone_idx = int(payload_hex[0:2], 16)
+            if zone_idx >= MAX_ZONES:
+                return   # domain code (0xF9/FA/FC etc.), not a real zone
 
             # Name starts at byte 2 (hex offset 4), strip null bytes (padding).
             # Trim a trailing half-byte so an odd-length payload still decodes its valid
@@ -2791,8 +3075,13 @@ class Plugin(indigo.PluginBase):
             if len(name_hex) % 2:
                 name_hex = name_hex[:-1]
             raw_bytes = bytes.fromhex(name_hex)
-            # Decode as UTF-8, strip null padding and whitespace
-            name = raw_bytes.replace(b'\x00', b'').decode("utf-8", errors="replace").strip()
+            # The name ends at the first padding byte: 0x00, or 0x7F, which Evohome uses to
+            # pad an unnamed zone (07-12-2026, finding 76; ramses_rf reads it the same way).
+            # str.strip() keeps DEL, so an unnamed zone was named twenty control characters.
+            # Control characters inside a name are left out.
+            raw_bytes = raw_bytes.split(b'\x00')[0].split(b'\x7f')[0]
+            name = "".join(ch for ch in raw_bytes.decode("utf-8", errors="replace")
+                           if ch.isprintable()).strip()
 
             if not name:
                 if self.debug:
@@ -2861,13 +3150,15 @@ class Plugin(indigo.PluginBase):
             )
 
             ts_now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            # No temperature or setpoint, and the mode "unknown", until the controller reports
+            # them (07-12-2026, finding 77): 0.00 degC and "schedule" were shown as if they
+            # had been heard. The report that made the device writes the real figure in the
+            # same pass, and the first mode report is the baseline, not a change.
             self._write_states(new_dev, [
-                {"key": "temperatureInput1", "value": 0.0,          "uiValue": "0.00 degC"},
-                {"key": "setpointHeat",      "value": 0.0,          "uiValue": "0.00 degC"},
                 # hvacHeaterIsOn is NOT set here: it's a built-in thermostat state that Indigo
                 # only creates after deviceStartComm() fires replacePluginPropsOnServer() to lock
                 # the thermostat capability props.  Indigo defaults it to False automatically.
-                {"key": "zoneMode",         "value": "schedule"},
+                {"key": "zoneMode",         "value": "unknown"},
                 {"key": "zoneControllerId","value": controller_id},
                 {"key": "zoneName",         "value": ""},
                 {"key": "lastSeen",         "value": ts_now},
@@ -2895,7 +3186,17 @@ class Plugin(indigo.PluginBase):
         temp_c        = data["temp"]
         controller_id = data.get("controller_id", "")
         ts            = self._format_ts(data.get("ts", ""))
-        ts_epoch      = self._ts_epoch(data.get("ts", ""))
+        # When the temperature was reported is when the Mac heard it (07-12-2026, finding 80).
+        # The gateway's own clock, trusted until then, made every reading look fresh while it
+        # ran fast and every one stale while it ran slow. A report with no receive time (none
+        # in practice) falls back to the gateway's time, as before.
+        heard_at = data.get("temp_rx")
+        if heard_at is not None:
+            seen       = datetime.fromtimestamp(heard_at).strftime("%Y-%m-%d %H:%M:%S")
+            seen_epoch = int(heard_at)
+        else:
+            seen       = ts
+            seen_epoch = self._ts_epoch(data.get("ts", ""))
 
         # hvacHeaterIsOn: True when zone temp is meaningfully below setpoint.
         # Used by HomeKit and other integrations to show the heating-active indicator.
@@ -2915,10 +3216,10 @@ class Plugin(indigo.PluginBase):
                 {"key": "lastSeen",         "value": ts},
                 # Only a temperature report moves this; setpoint and mode reports
                 # move lastSeen alone, which kept a frozen reading looking fresh.
-                {"key": "temperatureSeen",  "value": ts},
+                {"key": "temperatureSeen",  "value": seen},
                 # The same moment as seconds since the epoch (1.17.0). The text above is
                 # local wall-clock time, which repeats an hour when the clocks go back.
-                {"key": "temperatureSeenEpoch", "value": ts_epoch},
+                {"key": "temperatureSeenEpoch", "value": seen_epoch},
                 {"key": "online",            "value": "true"},
             ]
             # Only update zoneControllerId if non-empty — direct TRV messages
@@ -2960,6 +3261,11 @@ class Plugin(indigo.PluginBase):
                 seen_sp = None
             self._attr_seen[zone_idx] = (dev.states.get("zoneMode", ""),
                                          dev.states.get("zoneOverrideUntil", "") or "", seen_sp)
+        # A change whose mode report was missed (07-12-2026, finding 19): ask the controller
+        # for the zone's mode. Who changed it, and when, stay as they are until a real mode
+        # report answers; this report moves setpointHeat alone, as before.
+        if self._unexplained_setpoint(zone_idx, dev, setpoint_c):
+            self._ask_zone_mode(zone_idx)
 
         try:
             state_updates = [
@@ -2975,6 +3281,25 @@ class Plugin(indigo.PluginBase):
                 self.logger.debug(f"Zone {zone_idx} setpoint -> {setpoint_c:.2f}degC")
         except Exception as exc:
             self.logger.error(f"Error updating Zone {zone_idx} setpoint state: {exc}")
+
+    def _unexplained_setpoint(self, zone_idx, dev, setpoint_c):
+        """True when a setpoint report (2309) moves the zone from what it shows to a
+        temperature that neither the last mode report gave nor this plugin sent in the last
+        SOURCE_WINDOW_SECONDS: the mode report (2349) for that change was missed, so who
+        made it is not known (07-12-2026, finding 19). Read before the report is written."""
+        try:
+            shown = float(dev.states.get("setpointHeat", ""))
+        except (TypeError, ValueError):
+            return False          # nothing shown yet, so no change to explain
+        if abs(setpoint_c - shown) <= 0.05:
+            return False
+        seen = self._attr_seen.get(zone_idx)
+        if seen is not None and seen[2] is not None and abs(seen[2] - setpoint_c) <= 0.05:
+            return False
+        now = time.time()
+        return not any(abs(c[0] - setpoint_c) < SETPOINT_MATCH_C
+                       and now - c[1] <= SOURCE_WINDOW_SECONDS
+                       for c in self._sent_history.get(zone_idx, ()))
 
     @staticmethod
     def _change_source(new_setpoint, new_mode, sent, now, new_until="", history=()):
@@ -3004,9 +3329,13 @@ class Plugin(indigo.PluginBase):
             return SOURCE_TIMETABLE
         return SOURCE_MANUAL
 
-    def _source_states(self, dev, zone_idx, data):
+    def _source_states(self, dev, zone_idx, data, ours=False):
         """The setpointSource / setpointChangedAt states for a 2349 that changes what
-        the zone is doing, or [] when it only repeats what the device already shows."""
+        the zone is doing, or [] when it only repeats what the device already shows.
+
+        `ours` is a report already known to be our command, held by the controller at the
+        room's own limit (07-12-2026, finding 79). The first mode report for a zone whose
+        mode is not known yet is the baseline, not a change (finding 77)."""
         new_mode = data.get("mode", "schedule")
         new_sp   = data.get("setpoint")
         new_end  = data.get("until", "") or ""
@@ -3030,7 +3359,9 @@ class Plugin(indigo.PluginBase):
             return []
         now = time.time()
         recent = list(self._sent_history.get(zone_idx, ()))
-        if (new_mode == old_mode and new_end == old_end and new_sp is not None
+        if ours:
+            source = SOURCE_INDIGO
+        elif (new_mode == old_mode and new_end == old_end and new_sp is not None
                 and any(abs(c[0] - new_sp) < SETPOINT_MATCH_C
                         and now - c[1] <= SOURCE_WINDOW_SECONDS for c in recent)):
             # Only the temperature moved, to one we sent: our command has landed before the
@@ -3039,6 +3370,12 @@ class Plugin(indigo.PluginBase):
         else:
             source = self._change_source(new_sp, new_mode, self._sent_log.get(zone_idx), now,
                                          new_end, recent)
+        if old_mode in ("", "unknown") and source != SOURCE_INDIGO:
+            # Nothing had been heard of this zone's mode (a new device, finding 77): unless it
+            # is our own command, what the controller reports now is where the zone stands,
+            # and who set it is not known. Called a change, the first report on a new zone
+            # named someone outside Indigo for it.
+            return []
         if source == SOURCE_MANUAL:
             # A change by hand supersedes any command of ours still waiting for this zone:
             # left pending, the retry would send the old target back over it (1.18.0, review
@@ -3048,7 +3385,7 @@ class Plugin(indigo.PluginBase):
             with self._setpoint_tx_lock, self.pending_lock:
                 waiting = self.pending_setpoints.get(zone_idx)
                 accepted_at = (waiting.get("queued") or waiting.get("first")) if waiting else None
-                report_at = data.get("rx", now)
+                report_at = data.get("rx", time.monotonic())   # both monotonic (finding 72)
                 if waiting and accepted_at is not None and report_at >= accepted_at:
                     self.pending_setpoints.pop(zone_idx, None)
                     self.logger.debug(f"Zone {zone_idx}: our waiting command was dropped, "
@@ -3086,7 +3423,12 @@ class Plugin(indigo.PluginBase):
         ts            = self._format_ts(data.get("ts", ""))
 
         try:
-            source_updates = self._source_states(dev, zone_idx, data)
+            # Any mode report for the zone answers an ask still waiting for one (finding 19).
+            self._cancel_mode_ask(zone_idx)
+            clamped = self._clamped_echo(zone_idx, data)
+            if clamped is not None:
+                self._say_clamp(dev, zone_idx, *clamped)
+            source_updates = self._source_states(dev, zone_idx, data, ours=clamped is not None)
             state_updates = source_updates + [
                 {"key": "zoneMode",  "value": mode_str},
                 {"key": "zoneOverrideUntil", "value": data.get("until", "")},
@@ -3105,6 +3447,47 @@ class Plugin(indigo.PluginBase):
                 self.logger.debug(f"Zone {zone_idx} mode -> {mode_str}")
         except Exception as exc:
             self.logger.error(f"Error updating Zone {zone_idx} mode state: {exc}")
+
+    def _clamped_echo(self, zone_idx, data):
+        """Our command, held by the controller at the room's own limit (07-12-2026, finding
+        79): a mode report heard within CLAMP_ECHO_SECONDS of our latest send of the waiting
+        command, with its mode and end time, at another temperature. Evohome keeps each
+        room between a lowest and a highest setting and answers at once with the value it
+        kept. Taken for a change by hand, the plugin named someone outside Indigo for its
+        own setting and EvoHomeControl held the room for an hour. Clears the command, as
+        taken, and returns (sent, held); None for any other report.
+
+        Only a report within seconds counts: a person who turns a valve while ours waits
+        keeps our end time, and that change is still theirs (1.18.0)."""
+        rx       = data.get("rx")
+        reported = data.get("setpoint")
+        if rx is None or reported is None:
+            return None
+        with self._setpoint_tx_lock, self.pending_lock:
+            rec = self.pending_setpoints.get(zone_idx)
+            if not rec or rec.get("first") is None or rec.get("last") is None:
+                return None
+            if not 0 <= rx - rec["last"] <= CLAMP_ECHO_SECONDS:
+                return None
+            want_mode, want_until = self._command_mode(rec.get("until"))
+            if data.get("mode") != want_mode or (data.get("until") or "") != want_until:
+                return None
+            if abs(rec["sp"] - reported) < SETPOINT_MATCH_C:
+                return None
+            del self.pending_setpoints[zone_idx]
+        return rec["sp"], reported
+
+    def _say_clamp(self, dev, zone_idx, sent, held):
+        """Say once per room and limit that Evohome holds the room at its own limit."""
+        side = "above" if held < sent else "below"
+        if self._clamps_said.get(zone_idx) == (side, round(held, 2)):
+            self.logger.debug(f"Zone {zone_idx}: held at {held:.1f} degC, its limit, again")
+            return
+        self._clamps_said[zone_idx] = (side, round(held, 2))
+        self.logger.warning(
+            f"Evohome will not set '{dev.name}' {side} {round(held, 1):g} degrees, the room's "
+            f"own limit on the controller, so it holds the room at {round(held, 1):g} instead "
+            f"of the {round(sent, 1):g} degrees sent.")
 
     def _apply_offline_update(self, zone_idx):
         """Mark a zone device offline after an MQTT disconnect.
@@ -4139,6 +4522,76 @@ class Plugin(indigo.PluginBase):
             _os.replace(tmp, path)
         except Exception as exc:
             self.logger.debug(f"Could not save valve records: {exc}")
+
+    # --------------------------------------------------------------------------
+    # The record of settings sent, kept across a restart (07-12-2026, findings 71, 78, 117)
+    # --------------------------------------------------------------------------
+
+    def _sent_history_path(self):
+        """Beside the valve record: <install>/Preferences/Plugins/<bundle id>/."""
+        return _os.path.join(_os.path.dirname(self._trv_state_path()), SENT_HISTORY_FILENAME)
+
+    def _save_sent_history(self):
+        """Write our settings of the last SOURCE_WINDOW_SECONDS to a file, at once and at
+        shutdown. Held only in memory, they were lost on a restart, and the controller's
+        report of a setting sent just before it was then called a change made by hand.
+        Atomic, like the valve record; never raises."""
+        try:
+            now = time.time()
+            with self._setpoint_tx_lock:
+                zones = {
+                    str(zone): [[float(sp), float(at),
+                                 until.strftime("%Y-%m-%d %H:%M") if until is not None else None]
+                                for sp, at, until in entries
+                                if now - at <= SOURCE_WINDOW_SECONDS]
+                    for zone, entries in self._sent_history.items()}
+            zones = {zone: entries for zone, entries in zones.items() if entries}
+            path = self._sent_history_path()
+            tmp  = f"{path}.tmp.{_os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"zones": zones}, fh, indent=2)
+                fh.flush()
+                _os.fsync(fh.fileno())
+            _os.replace(tmp, path)
+        except Exception as exc:
+            self.logger.debug(f"Could not save the record of settings sent: {exc}")
+
+    def _load_sent_history(self):
+        """Read the record back at startup, dropping settings older than the window. A
+        missing file is normal (nothing sent lately) and said nothing about; a damaged one
+        is ignored with one line, and the plugin starts as it did before the record was kept."""
+        try:
+            with open(self._sent_history_path(), "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as exc:
+            self.logger.warning(f"The record of settings sent before the restart could not "
+                                f"be read, so it was ignored: {exc}")
+            return
+        try:
+            now     = time.time()
+            history = {}
+            for zone, entries in raw["zones"].items():
+                kept = []
+                for sp, at, until in entries:
+                    sp, at = float(sp), float(at)
+                    if until is not None:
+                        until = datetime.strptime(until, "%Y-%m-%d %H:%M")
+                    if now - at <= SOURCE_WINDOW_SECONDS:
+                        kept.append((sp, at, until))
+                if kept:
+                    history[int(zone)] = kept[-SENT_HISTORY_MAX:]
+        except Exception as exc:
+            self.logger.warning(f"The record of settings sent before the restart was not "
+                                f"in the expected form, so it was ignored: {exc}")
+            return
+        with self._setpoint_tx_lock:
+            self._sent_history = history
+            self._sent_log     = {zone: entries[-1] for zone, entries in history.items()}
+        if history:
+            self.logger.debug(f"  Restored the settings sent to {len(history)} zone(s) in the "
+                              f"last {SOURCE_WINDOW_SECONDS // 60} minutes")
 
     def _publish_trv_states(self):
         """Push each zone's valve summary onto its device, only where it has changed.

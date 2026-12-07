@@ -80,9 +80,11 @@ def test_gw_empty(rp):
 # _format_ts — ISO parse, pre-NTP sentinel, fallback
 # --------------------------------------------------------------------------
 
-def test_format_ts_valid_iso(plug):
+def test_format_ts_valid_iso(plug, london):
+    # 14:30 UTC in June is 15:30 in the house (BST). Pinned to house time: on a host far
+    # from London the date itself moves (Auckland reads 27 June).
     out = plug._format_ts("2026-06-26T14:30:00+00:00")
-    assert out.startswith("2026-06-26")
+    assert out == "2026-06-26 15:30:00"
 
 def test_format_ts_pre_ntp_uses_now(plug):
     out = plug._format_ts("1970-01-01T05:42:17+00:00")
@@ -116,12 +118,14 @@ def test_2349_unknown_setpoint_not_carried(plug):
     fields = ["045", "I", "---", "01:123456", "--:------", "--:------", "2349", "007", "007FFF02FFFFFF"]
     plug._parse_opcode_2349(fields, "007FFF02FFFFFF", "ts")
     assert "setpoint" not in plug.pending_updates[0]
+    assert "mode_setpoint" not in plug.pending_updates[0]
     assert plug.pending_updates[0]["mode"] == "permanent override"
 
 def test_2349_known_setpoint_carried(plug):
     fields = ["045", "I", "---", "01:123456", "--:------", "--:------", "2349", "007", "00086602FFFFFF"]
     plug._parse_opcode_2349(fields, "00086602FFFFFF", "ts")
-    assert plug.pending_updates[0]["setpoint"] == pytest.approx(21.5)
+    # Kept apart from a setpoint report's temperature (07-12-2026, finding 81).
+    assert plug.pending_updates[0]["mode_setpoint"] == pytest.approx(21.5)
     assert plug.pending_updates[0]["mode"] == "permanent override"
 
 def test_2349_domain_code_skipped(plug):

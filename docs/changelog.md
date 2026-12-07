@@ -7,6 +7,23 @@ nav_order: 12
 
 The newest version is at the top.
 
+## 1.19.5 — 7 December 2026
+
+The second batch of fixes from the deep review of the heating plugins: how settings are sent and confirmed, how the controller's reports are read, and who is said to have made a change.
+
+- When the plugin hears a zone's temperature setting change but misses the controller's report of its mode, it now asks the controller for that zone's mode before saying who made the change, at most once every ten minutes per zone.
+- Increase and Decrease Heat Setpoint step from a setting still on its way, so three quick presses make three steps.
+- A setting from Indigo's own thermostat actions that cannot be sent is a warning naming the room, the temperature and the reason, once per room.
+- An error inside Set Temperature for a While is answered as a refusal, with an error in the Event Log, instead of reaching the caller.
+- A dropped setting is logged with the room's name and the real reason, and a renewed setting always goes out at least once before it can be given up.
+- Settings sent in the last 15 minutes are remembered across a restart, so the plugin's own setting is not called a change by hand.
+- Putting the Mac's clock back no longer stalls settings, and end times on the night the clocks go back are compared as real moments.
+- Missing readings, figures no room can have, and zone names made only of padding are no longer taken as real.
+- A new zone shows no temperature or setpoint until it is heard, its mode reads "unknown", and its first mode report is not called a change.
+- A setting Evohome holds at a room's own limit counts as the plugin's, with one warning naming the limit.
+- Temperature Last Reported uses the Mac's clock, and a setpoint report and a mode report heard together are each applied as what they are.
+- The tests no longer read the real IndigoSecrets.py, so they give the same answer on GitHub as on the Mac.
+
 ## 1.19.4 — 7 December 2026
 
 The first batch of fixes from a deep review of the heating plugins: the link to the MQTT broker, the watch on the gateway and the alerts.

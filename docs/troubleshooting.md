@@ -43,6 +43,21 @@ The Event Log says why:
 - **"not connected to its MQTT broker"** — the plugin has lost the broker. See the sections above. The log says this once, not for every setting refused.
 - **"the gateway has not been found yet"** — the plugin has not heard the gateway yet. This too is said once.
 - **"no valid controller ID"** — the plugin has not yet heard a reading from the Evohome controller. Wait for the zone's first reading, then try again.
+- **"the gateway is offline"**, **"not hearing the Evohome controller"** or **"passing on no radio messages"** — the gateway cannot carry a setting just now. See [Keeping the gateway running](gateway-watchdog.md).
+
+A setting from Indigo's own thermostat actions that cannot be sent is a warning naming the room, the temperature and the reason, written once for each room until a setting gets through.
+
+## The log says Evohome will not set a room above or below a temperature
+
+Each Evohome zone can have its own lowest and highest temperature, set on the controller. Evohome holds a setting outside them at the limit, and the plugin counts that as its own setting. The line is written once for each room and limit. To use a temperature outside it, change the zone's limits on the Evohome controller.
+
+## The log says a setting was never sent, or that Evohome did not confirm it
+
+The line names the room and the reason. *Never sent* means the gateway or the broker was down for the two minutes the setting waited, or until its end time passed. *Did not confirm* means the setting went out but the controller never reported it back. Whatever sent the setting can send it again.
+
+## The log says the record of settings sent before the restart could not be read
+
+The file was damaged, so the plugin started without it. Nothing needs doing, as it writes a new one with the next setting. Until then, the controller's report of a setting sent just before the restart may show as *manual*.
 
 ## A zone will not go back to its schedule
 

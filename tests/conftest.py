@@ -10,6 +10,7 @@
 import enum
 import os
 import sys
+import time
 import types
 from unittest.mock import MagicMock
 
@@ -63,6 +64,10 @@ def _make_indigo_stub():
     ind.kStateImageSel = MagicMock()
 
     ind.server       = MagicMock()
+    # Assigned outright, not left to MagicMock's on-demand child: the autouse fixture below
+    # monkeypatches it, and pytest 9.2's undo deletes an attribute that was never in the
+    # object's own __dict__, which would leave every later test without it.
+    ind.server.getInstallFolderPath = MagicMock(name="getInstallFolderPath")
     ind.devices      = MagicMock()
     ind.variables    = MagicMock()
     ind.device       = MagicMock()
@@ -118,6 +123,13 @@ sys.modules["paho"]            = _paho
 sys.modules["paho.mqtt"]       = _paho_mqtt
 sys.modules["paho.mqtt.client"] = _paho_client
 
+# An empty IndigoSecrets, in place before the plugin loads. plugin.py puts the Indigo folder
+# on sys.path and reads its credentials from IndigoSecrets.py there, so on the Indigo Mac the
+# suite read the real file and behaved unlike CI, which has none: a test passed here and
+# failed there. With this stand-in each `from IndigoSecrets import X` falls back to its
+# default everywhere, and a test that needs a broker or a key sets a made-up one itself.
+sys.modules["IndigoSecrets"] = types.ModuleType("IndigoSecrets")
+
 sys.path.insert(0, SERVER_PLUGIN)
 
 import plugin as ramses_plugin   # noqa: E402  (import after stubs are in place)
@@ -135,3 +147,39 @@ def plug():
     p = ramses_plugin.Plugin("uk.co.clives.ramses.esp", "RAMSES ESP", "1.4.0", {})
     p.logger = MagicMock()
     return p
+
+
+@pytest.fixture(autouse=True)
+def install_folder(tmp_path, monkeypatch):
+    """Indigo's install folder, pointed at a scratch folder for every test.
+
+    The plugin keeps its state files (the valve record, the record of settings it has
+    sent) under <install>/Preferences/Plugins/<bundle id>/. With the bare stub, a test
+    that reached one built a folder tree named after a MagicMock in whatever folder
+    pytest ran from, the clone included. Now nothing a test writes leaves tmp_path."""
+    folder = tmp_path / "indigo-install"
+    folder.mkdir()
+    monkeypatch.setattr(ramses_plugin.indigo.server, "getInstallFolderPath",
+                        lambda: str(folder))
+    return folder
+
+
+@pytest.fixture
+def london():
+    """Run the test in house time, Europe/London, whatever zone the host is in.
+
+    The plugin works in the Mac's own local time, and the house is in London. A test of
+    the nights the clocks change, or of a time shown in house time, must give the same
+    answer wherever the suite runs: GitHub's runners are on UTC, and a London-only answer
+    there can hide the very fault the test is for."""
+    old = os.environ.get("TZ")
+    os.environ["TZ"] = "Europe/London"
+    time.tzset()
+    try:
+        yield
+    finally:
+        if old is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = old
+        time.tzset()

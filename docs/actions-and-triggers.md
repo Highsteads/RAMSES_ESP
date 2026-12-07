@@ -10,17 +10,19 @@ nav_order: 8
 A zone answers Indigo's standard thermostat actions, wherever you use them — the device list, a control page, a schedule, a trigger, an action group or HomeKit:
 
 - **Set Heat Setpoint** sets the zone to the temperature you give.
-- **Increase Heat Setpoint** and **Decrease Heat Setpoint** move it up or down by the amount you give.
+- **Increase Heat Setpoint** and **Decrease Heat Setpoint** move it up or down by the amount you give. They step from a setting still on its way to Evohome, so three quick presses make three steps, not one.
 
 Each one sends the zone a permanent override, which it keeps until something changes it. The temperature is kept between 8 °C and 35 °C. The [How it works](how-it-works.md) page says more.
+
+These actions have no way to hand a refusal back to whatever asked. So when a setting cannot be sent, because the gateway is offline say, the Event Log says so as a warning that names the room, the temperature and the reason, once for each room until a setting gets through.
 
 ## Setting a temperature for a while
 
 The plugin's **Set Temperature for a While** action, on a zone, sets it to the temperature you give for the number of minutes you give, from 10 minutes to 24 hours. When the time runs out, Evohome puts the zone back on its own timetable by itself, with nothing needed from Indigo. That makes it the safer choice for an automation: if Indigo stops, the house goes back to the timetable instead of holding the last temperature it was sent. My EvoHome Heating Controller plugin uses it and renews it each hour.
 
-Instead of a number of minutes you can give an end date and time, as `YYYY-MM-DD HH:MM`, up to a year ahead. If both are filled in, the end date wins. An end in the past or more than a year away is refused with a line in the Event Log, and nothing is sent. From a script the property is `until`, alongside `setpoint`. A length in minutes is counted in real time, so a two-hour setting started on the night the clocks change still lasts two hours.
+Instead of a number of minutes you can give an end date and time, as `YYYY-MM-DD HH:MM`, up to a year ahead. If both are filled in, the end date wins. An end in the past or more than a year away is refused with a line in the Event Log, and nothing is sent. From a script the property is `until`, alongside `setpoint`. A length in minutes is counted in real time, so a two-hour setting started on the night the clocks change still lasts two hours. On the night the clocks go back, an end time between 1am and 2am means the next time the clock shows it.
 
-Called from a script with `executeAction`, the action answers `{"accepted": True or False, "reason": "..."}` (1.18.0). *Accepted* means the command is queued to go to the gateway, within a few seconds (1.18.1); *refused* gives the reason, such as *the gateway is offline*, and nothing was sent. EvoHome Heating Controller uses this to know a refused setting was never sent.
+Called from a script with `executeAction`, the action answers `{"accepted": True or False, "reason": "..."}` (1.18.0). *Accepted* means the command is queued to go to the gateway, within a few seconds (1.18.1). *Refused* gives the reason, such as *the gateway is offline*, and nothing was sent. EvoHome Heating Controller uses this to know a refused setting was never sent. An error inside the action is answered as a refusal too, with a reason that begins *RAMSES ESP hit an error*, and the Event Log names the room.
 
 A new temperature can only be sent once the plugin has found the gateway, is connected to the broker, and has heard at least one reading from the Evohome controller. If any of those is missing, the Event Log says which, and nothing is sent.
 
