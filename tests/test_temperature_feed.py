@@ -275,3 +275,27 @@ def test_a_damaged_record_is_warned_of_once_and_set_aside(feed, rp, monkeypatch)
     third, _sent3 = _restarted(rp, clock, monkeypatch)
     assert not [c for c in third.logger.warning.call_args_list
                 if "room-temperature" in c.args[0]], "the next start was not quiet"
+
+
+def test_a_path_that_fails_while_setting_the_record_aside_does_not_stop_startup(
+        feed, rp, monkeypatch):
+    plug, clock, _sent = feed
+    path = plug._temp_feed_path()
+    import os
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("{not json")
+    real, calls = rp.Plugin._temp_feed_path, [0]
+
+    def second_call_raises(self):
+        calls[0] += 1
+        if calls[0] == 2:
+            raise RuntimeError("no preferences folder")
+        return real(self)
+
+    monkeypatch.setattr(rp.Plugin, "_temp_feed_path", second_call_raises)
+    again, _sent2 = _restarted(rp, clock, monkeypatch)       # must not raise
+    assert calls[0] >= 2
+    said = [c.args[0] for c in again.logger.warning.call_args_list
+            if "could not be read" in c.args[0]]
+    assert len(said) == 1

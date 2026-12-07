@@ -7,7 +7,7 @@
 #              message stream, and creates/updates Indigo custom devices for each zone.
 # Author:      CliveS & Claude Opus 5, Claude Opus 5.5, Claude Fable 5.2
 # Date:        07-12-2026 UK
-# Version:     1.19.7
+# Version:     1.19.8
 #
 # Release history: docs/changelog.md in the repository.
 
@@ -356,6 +356,8 @@ SETPOINT_GIVE_UP_SECONDS = 300
 # every few seconds. This is reached only if the loop stalls for about 25 minutes.
 SETPOINT_FORGET_SECONDS = 1800
 SETPOINT_MATCH_C        = 0.26
+# The reason given when a device's address is not a zone number (callers compare against it).
+NO_ZONE_NUMBER = "the device has no zone number"
 # A refusal's reason in the words the Event Log uses. EvoHomeControl reads the reasons
 # themselves, so they are not changed; only "MQTT is not connected" reads badly in a sentence.
 REFUSAL_WORDS = {"MQTT is not connected": "the plugin is not connected to its MQTT broker"}
@@ -1417,6 +1419,16 @@ class Plugin(indigo.PluginBase):
             return
         text = (f"'{dev.name}' was not set to {round(float(setpoint_c), 1):g} degrees, because "
                 f"{REFUSAL_WORDS.get(reason, reason)}. Nothing was sent to Evohome.")
+        if reason == NO_ZONE_NUMBER:
+            # Said once per device, shared with the timed action and re-armed only when
+            # that zone is accepted. _indigo_refused is cleared by any accepted zone, so one
+            # bad zone among good ones would warn on every call (07-12-2026, audit N2).
+            if dev.id in self._zone_number_said:
+                self.logger.debug(text)
+                return
+            self._zone_number_said.add(dev.id)
+            self.logger.warning(text)
+            return
         if dev.id in self._indigo_refused:
             self.logger.debug(text)
             return
@@ -1457,7 +1469,7 @@ class Plugin(indigo.PluginBase):
                 self.logger.warning(text)
             else:
                 self.logger.debug(text)
-            return False, "the device has no zone number"
+            return False, NO_ZONE_NUMBER
         self._zone_number_said.discard(dev.id)
         # The same words as the paced queue uses when it is held, so the two cannot drift.
         why = self._gateway_unusable()
@@ -2651,10 +2663,10 @@ class Plugin(indigo.PluginBase):
         except Exception as exc:
             self.logger.warning(f"The record of an open room-temperature alert could not be "
                                 f"read, so it was ignored and set aside: {exc}")
-            path = self._temp_feed_path()
             try:
+                path = self._temp_feed_path()
                 _os.replace(path, path + ".bad")
-            except OSError:
+            except Exception:
                 pass
             return
         self._temp_feed_alerted     = alerted

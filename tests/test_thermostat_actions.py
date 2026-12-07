@@ -294,3 +294,46 @@ def test_one_zone_with_a_bad_address_among_good_ones_is_said_once(zone, monkeypa
     bad.address = "nope"
     plug.action_set_temporary_setpoint(_action(bad, setpoint="21", minutes="120"), bad)
     assert len([w for w in _warnings(plug) if "Odd Radiator" in w]) == 2
+
+
+# ==========================================================================
+# One bad zone among good ones is said once, whichever path it arrives by
+# ==========================================================================
+
+def _bad_zone_among_good(plug, dev):
+    bad = FakeZone()
+    bad.id, bad.name, bad.address = 1000099, "Spare Radiator", "not a zone"
+    return bad
+
+
+def _says_bad_zone(plug):
+    return [w for w in _warnings(plug) if "Spare Radiator" in w]
+
+
+def test_indigos_set_heat_setpoint_says_a_bad_zone_once_among_good_ones(zone, rp):
+    plug, dev = zone
+    bad = _bad_zone_among_good(plug, dev)
+    for value in (20.0, 21.0, 22.0):
+        plug.actionControlThermostat(_thermostat(rp, "SetHeatSetpoint", value), bad)
+        plug.actionControlThermostat(_thermostat(rp, "SetHeatSetpoint", value), dev)
+    assert len(_says_bad_zone(plug)) == 1
+    assert plug.pending_setpoints.get(7) is not None, "the good zone was still accepted"
+
+
+def test_the_indigo_path_and_the_timed_action_share_one_warning(zone, rp):
+    plug, dev = zone
+    bad = _bad_zone_among_good(plug, dev)
+    plug.actionControlThermostat(_thermostat(rp, "SetHeatSetpoint", 21.0), bad)
+    plug.action_set_temporary_setpoint(_action(bad, setpoint="21", minutes="120"), bad)
+    plug.actionControlThermostat(_thermostat(rp, "SetHeatSetpoint", 21.0), dev)
+    plug.action_set_temporary_setpoint(_action(bad, setpoint="21", minutes="120"), bad)
+    assert len(_says_bad_zone(plug)) == 1
+
+
+def test_a_refusal_the_caller_says_is_not_marked_as_said_by_the_function(zone):
+    plug, dev = zone
+    bad = _bad_zone_among_good(plug, dev)
+    ok, reason = plug._validate_and_publish_setpoint(bad, 21.0, "set", say_refusal=False)
+    assert (ok, reason) == (False, "the device has no zone number")
+    assert bad.id not in plug._zone_number_said
+    assert _says_bad_zone(plug) == []

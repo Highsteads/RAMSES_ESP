@@ -7,6 +7,14 @@ nav_order: 12
 
 The newest version is at the top.
 
+## 1.19.8 — 7 December 2026
+
+The fifth batch of fixes from the deep review of the heating plugins: two small items and a test from the audit of the fourth batch.
+
+- A thermostat whose address is not a zone number is now warned about once on Indigo's own thermostat controls as well, even when other rooms are set in between, and again only after that zone has been accepted.
+- A damaged room-temperature alert record no longer stops the plugin starting if its folder cannot be found when the record is set aside.
+- A new test checks that a refusal its caller reports is not marked as already reported.
+
 ## 1.19.7 — 7 December 2026
 
 The fourth batch of fixes from the deep review of the heating plugins: three small items from the audit of the third batch, and two new tests.
