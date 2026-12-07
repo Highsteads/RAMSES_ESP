@@ -45,7 +45,7 @@ Every message a radiator valve sends, whatever it is about, tells the plugin tha
 
 The plugin also listens to the boiler relay, which reports whether it is closed, and to the controller's two figures for how much heat it wants. Those make up the [Boiler Relay](boiler-relay.md) device.
 
-Each radiator valve tells the controller, about every twenty minutes, how hard it wants heat for its zone, and about once an hour, and whenever it changes, whether its window detection senses an open window. The plugin reads both from the valves talking to your own controller, never a neighbour's, and shows them on the zone as **Heat Demand (%)** and **Window**. It keeps the latest of each, with the time it arrived, in a file beside the valve record, so a restart does not lose them.
+Each radiator valve tells the controller, about every twenty minutes (the protocol notes say so, and one short listen agreed), how hard it wants heat for its zone, and about once an hour, and whenever it changes, whether its window detection senses an open window. The plugin reads both from the valves talking to your own controller, never a neighbour's, and shows them on the zone as **Heat Demand (%)** and **Window**. It keeps the latest of each, with the time it arrived, in a file beside the valve record, so a restart does not lose them. A zone reads unknown if no valve has reported in the last hour (the last three hours for a window).
 
 **Only your own controller counts.** The plugin remembers the first Evohome controller it hears and ignores any other, so a neighbour's Evohome in radio range cannot change your zones. It says once in the Event Log when it hears another controller.
 

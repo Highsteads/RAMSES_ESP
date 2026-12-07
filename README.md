@@ -35,7 +35,7 @@ This plugin lets [Indigo](https://www.indigodomo.com) work with a **Honeywell Ev
 |---|---|
 | Zone temperatures, setpoints, modes, names and timetables from an Evohome controller | Proven here |
 | Radiator valves (HR92): battery and liveness | Proven here |
-| Radiator valves (HR92): window state and heat demand | Checked against this house's own valve messages; not yet seen in a running plugin, and a valve reporting an open window not yet heard |
+| Radiator valves (HR92): window state and heat demand | Built from the documents, not yet proven |
 | Boiler relay (BDR91) | Proven here |
 | Heat demand from an underfloor heating controller (HCE80 or HCC80) | Built from the documents, not yet proven |
 | A zone's demand from the controller's own message to the zone's relay (0008), for zones with no valve reporting | Built from the documents, not yet proven |
@@ -59,7 +59,7 @@ The [full guide](https://highsteads.github.io/RAMSES_ESP/) goes through each ste
 
 ## What's new
 
-**v1.20.0** — Each zone now shows **Window** (Open, Closed or Not known, from the radiator valve's own window detection) and **Heat Demand (%)** (how hard the zone's valves are asking for heat). Use Indigo's Device State Changed trigger on Window to act when a window is opened or shut. Both come from radio messages the plugin already heard and used to throw away; it sends nothing new.
+**v1.20.0** — Each zone now shows **Window** (Open, Closed or Not known, from the radiator valve's own window detection) and **Heat Demand (%)** (how hard the zone's valves are asking for heat). Use Indigo's Device State Changed trigger on Window to act when a window is opened or shut. Both come from radio messages the plugin already heard and used to throw away; it sends nothing new. Both are built from the documents and not yet proven: demand reports from this house's valves were heard in a listen, but no open window has been heard and the states have not yet been seen in a running plugin.
 
 **v1.19.13** — The relay device type is now called RAMSES Relay and the menu item Bring Back Deleted Relays, since a hot-water relay is handled the same way as the boiler's.
 

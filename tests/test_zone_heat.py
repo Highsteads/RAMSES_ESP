@@ -243,6 +243,22 @@ class TestRegistry:
         rec(reg, f"076  I --- {VALVE_B} --:------ {CTL} 12B0 003 040000", NOW + 60)
         assert reg.zone_view(4, NOW + 60)["window"] == Z.WINDOW_CLOSED
 
+    def test_an_open_reading_first_and_a_closed_one_later_still_reads_open(self):
+        reg = Z.ZoneHeatRegistry()
+        rec(reg, f"076  I --- {VALVE_B} --:------ {CTL} 12B0 003 04C800", NOW)
+        rec(reg, f"076  I --- {VALVE_A} --:------ {CTL} 12B0 003 040000", NOW + 60)
+        assert reg.zone_view(4, NOW + 60)["window"] == Z.WINDOW_OPEN
+
+    def test_only_a_valve_can_set_a_window_for_the_controller(self):
+        # ramses_rf has the controller itself and the valves speaking 12B0; an underfloor
+        # controller (02:) or any other device (34: a room thermostat) is not read.
+        for other in ("02:000921", "34:111222", "13:109598", "18:199952"):
+            line = f"076  I --- {other} --:------ {CTL} 12B0 003 04C800"
+            assert report(line) is None, other
+            reg = Z.ZoneHeatRegistry()
+            reg.record(report(line), NOW)
+            assert reg.zone_view(4, NOW) is None, other
+
     def test_an_old_window_reading_turns_to_not_known(self):
         reg = Z.ZoneHeatRegistry()
         rec(reg, f"076  I --- {VALVE_A} --:------ {CTL} 12B0 003 04C800", NOW)
@@ -310,15 +326,58 @@ class TestRegistry:
         assert Z.ZoneHeatRegistry().load_dict(None) == 0
 
 
+class TestSavedTimes:
+    """A saved time that is not believable would keep a reading fresh for ever."""
+
+    @staticmethod
+    def entry(**times):
+        item = {"src": VALVE_A, "zone": 3, "window": "open", "demand": 40}
+        item.update(times)
+        return {"zones": [item]}
+
+    def test_a_sane_time_loads(self):
+        assert Z.ZoneHeatRegistry().load_dict(
+            self.entry(window_ts=NOW, demand_ts=NOW - 5), now=NOW) == 1
+
+    def test_a_little_clock_skew_is_allowed(self):
+        assert Z.ZoneHeatRegistry().load_dict(
+            self.entry(window_ts=NOW + Z.CLOCK_SKEW_SECONDS), now=NOW) == 1
+
+    def test_a_time_in_the_future_is_refused(self):
+        for key in ("window_ts", "demand_ts", "relay_demand_ts"):
+            reg = Z.ZoneHeatRegistry()
+            assert reg.load_dict(self.entry(**{key: NOW + Z.CLOCK_SKEW_SECONDS + 1}),
+                                 now=NOW) == 0, key
+            assert reg.zones() == []
+
+    def test_a_time_that_is_not_finite_is_refused(self):
+        for bad in (float("inf"), float("-inf"), float("nan"), "nan", "inf"):
+            reg = Z.ZoneHeatRegistry()
+            assert reg.load_dict(self.entry(window_ts=bad), now=NOW) == 0, bad
+            assert reg.zones() == []
+
+    def test_a_far_future_reading_cannot_stay_fresh(self):
+        reg = Z.ZoneHeatRegistry()
+        reg.load_dict(self.entry(window_ts=NOW * 1000), now=NOW)
+        assert reg.zone_view(3, NOW + 10 * 3600) is None
+
+    def test_a_time_in_json_round_trips(self):
+        data = json.loads(json.dumps(self.entry(window_ts=NOW)))
+        assert Z.ZoneHeatRegistry().load_dict(data, now=NOW) == 1
+
+
 def test_demand_words():
     assert Z.demand_words(-1) == "unknown"
     assert Z.demand_words(None) == "unknown"
     assert Z.demand_words(45) == "45%"
 
 
-def test_only_valve_reports_are_called_proven_here():
-    assert Z.proven_here("3150", VALVE_A)
-    assert Z.proven_here("12B0", VALVE_A)
+def test_nothing_is_called_proven_here_yet():
+    # The valves' demand reports were heard in a listen, but no open window has been heard
+    # and the states have not been seen in a running plugin: everything is "built from the
+    # documents, not yet proven" until that changes.
+    assert not Z.proven_here("3150", VALVE_A)
+    assert not Z.proven_here("12B0", VALVE_A)
     assert not Z.proven_here("3150", "02:000921")
     assert not Z.proven_here("0008", CTL)
     assert not Z.proven_here("12B0", CTL)
@@ -406,8 +465,12 @@ class TestPluginWiring:
         plug._parse_ramses_message(line, "ts")
         said = [m for m in infos(plug) if "not yet been proven" in m]
         assert len(said) == 1
+        # A valve's report is no longer called proven, so it is said too, once for its kind.
         plug._parse_ramses_message(REC_3150_ZONE3, "ts")
-        assert len([m for m in infos(plug) if "not yet been proven" in m]) == 1
+        plug._parse_ramses_message(REC_3150_ZONE3, "ts")
+        plug._parse_ramses_message(REC_3150_ZONE10, "ts")
+        assert len([m for m in infos(plug) if "not yet been proven" in m]) == 2
+        assert len([m for m in infos(plug) if "reading 3150 reports from 04:" in m]) == 1
 
     def test_first_pass_writes_both_states_then_only_changes(self, wired):
         plug, devs = wired
@@ -486,12 +549,61 @@ class TestPluginWiring:
         warned = [c.args[0] for c in plug.logger.warning.call_args_list]
         assert len([w for w in warned if "Zone 3" in w]) == 1
 
-    def test_main_loop_stage_isolated(self, rp):
-        """The publish runs in its own try in the main pass, like the valve stage."""
-        import inspect
-        src = inspect.getsource(rp.Plugin._main_loop_pass)
-        assert "self._publish_zone_heat_states()" in src
-        assert '_pass_failed("zone heat"' in src
+    def test_a_failing_publish_does_not_stop_the_rest_of_the_pass(self, wired, monkeypatch):
+        """The publish has its own try in the main pass: a fault there is warned, and the
+        later stages (zone names, the sleep) still run."""
+        plug, _ = wired
+
+        def boom():
+            raise RuntimeError("state write refused")
+        monkeypatch.setattr(plug, "_publish_zone_heat_states", boom)
+        monkeypatch.setattr(plug, "_watchdog_tick", lambda _x: None)
+        monkeypatch.setattr(plug, "_publish_gateway_status", lambda: None)
+        monkeypatch.setattr(plug, "_publish_trv_states", lambda: None)
+        monkeypatch.setattr(plug, "_publish_relay_states", lambda: None)
+        named, slept = [], []
+        monkeypatch.setattr(plug, "_apply_zone_name_update", lambda z, n: named.append((z, n)))
+        monkeypatch.setattr(plug, "sleep", lambda s: slept.append(s))
+        plug.mqtt_connected = True
+        plug._zone_names_requested = True
+        plug.pending_zone_names[3] = "Kitchen"
+        plug._main_loop_pass()
+        assert named == [(3, "Kitchen")], "a stage after the zone heat publish still ran"
+        assert slept, "the pass reached its end"
+        warned = [c.args[0] for c in plug.logger.warning.call_args_list]
+        assert any("Window and heat demand update failed" in w for w in warned)
+        plug._main_loop_pass()
+        assert len([c for c in plug.logger.warning.call_args_list
+                    if "Window and heat demand" in c.args[0]]) == 1, "warned once"
+
+    def test_an_unchanged_zone_is_not_fetched_or_written_again(self, wired, monkeypatch):
+        plug, devs = wired
+        plug._parse_ramses_message(REC_3150_ZONE3, "ts")
+        plug._publish_zone_heat_states()
+        fetched, writes = [], []
+        real_find = plug._find_zone_device
+        monkeypatch.setattr(plug, "_find_zone_device",
+                            lambda z: (fetched.append(z), real_find(z))[1])
+        monkeypatch.setattr(plug, "_write_states", lambda d, s: writes.append((d, s)))
+        plug._publish_zone_heat_states()
+        assert fetched == [] and writes == [], "nothing moved: no fetch, no write"
+        # and a zone that does move is fetched again, so the skip is not blanket
+        plug._parse_ramses_message(f"061  I --- {VALVE_A} --:------ {CTL} 3150 002 0364", "ts")
+        plug._publish_zone_heat_states()
+        assert fetched == [3] and len(writes) == 1
+
+    def test_a_restarted_device_is_written_again(self, wired):
+        plug, devs = wired
+        plug._parse_ramses_message(REC_3150_ZONE3, "ts")
+        plug._publish_zone_heat_states()
+        assert 3 in plug._zone_heat_published
+        n = len(devs[101].written)
+        plug._publish_zone_heat_states()
+        assert len(devs[101].written) == n
+        plug.deviceStartComm(devs[101])
+        assert 3 not in plug._zone_heat_published, "deviceStartComm forgets what it wrote"
+        plug._publish_zone_heat_states()
+        assert devs[101].written[-1] == {"windowState": "unknown", "heatDemand": 0}
 
     def test_states_are_declared(self):
         with open(os.path.join(_SP, "Devices.xml"), encoding="utf-8") as fh:

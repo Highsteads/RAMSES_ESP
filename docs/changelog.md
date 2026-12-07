@@ -16,7 +16,8 @@ Each zone now shows two more things its radiator valves were already telling the
 - Use Indigo's **Device State Changed** trigger on **Window** to do something when a window is opened or shut.
 - The readings are kept in a file beside the valve record, so a restart puts back what was known rather than turning every zone to Not known.
 - Nothing new is sent to the radio. A report in a form the plugin cannot read is skipped and said once in the Event Log.
-- Built from the documents, not yet proven: a zone's demand from an underfloor heating controller, or, for a zone with no valve reporting, from the controller's own message to the zone's relay, and a window report sent by the controller itself. The Event Log says so the first time one is read.
+- Built from the documents, not yet proven: both states. Demand reports from this house's valves were heard in a listen, but no open window has been heard and the states have not been seen in a running plugin. The "about every twenty minutes" figure comes from the protocol notes and that one short listen. The Event Log says so the first time a valve's report is read.
+- Also built from the documents, not yet proven: a zone's demand from an underfloor heating controller, or, for a zone with no valve reporting, from the controller's own message to the zone's relay, and a window report sent by the controller itself. The Event Log says so the first time one is read.
 
 ## 1.19.13 — 7 December 2026
 

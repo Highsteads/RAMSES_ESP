@@ -10,7 +10,9 @@
 #
 # WHY THIS EXISTS. Each radiator valve tells the controller, about every twenty minutes and
 # whenever it changes, how hard it wants heat (3150), and once an hour and whenever it
-# changes, whether its own window detection thinks a window is open (12B0). Until 1.20.0
+# changes, whether its own window detection thinks a window is open (12B0). Those two
+# intervals come from ramses_rf's notes and one short passive listen on this house's gateway
+# (07-12-2026), not from a long measurement. Until 1.20.0
 # the plugin heard both and used them only as proof the valve was alive.
 #
 # Packet layouts, from ramses_rf (MIT, Copyright (c) 2021-2026 D. Bonnes and E. Broerse,
@@ -38,6 +40,9 @@
 # ramses_trv.trv_zone_from_fields already relies on); a packet a valve sends to itself does
 # not, so those are never read here.
 
+import math
+import time
+
 OPCODE_WINDOW       = "12B0"
 OPCODE_HEAT_DEMAND  = "3150"
 OPCODE_RELAY_DEMAND = "0008"
@@ -50,12 +55,15 @@ WINDOW_UNKNOWN = "unknown"
 DEMAND_UNKNOWN = -1                 # a percentage nobody has reported, as on the relay device
 
 # How long a reading stands. A valve repeats 12B0 about hourly (ramses_rf's schema note) and
-# 3150 about every twenty minutes, so a window reading survives two lost repeats and a demand
-# figure two or three, then turns to "not known" rather than claiming a stale fact.
+# 3150 about every twenty minutes (both figures from ramses_rf's notes and one short listen),
+# so a window reading survives two lost repeats and a demand figure two or three, then turns
+# to "not known" rather than claiming a stale fact.
 WINDOW_FRESH_SECONDS = 3 * 3600
 DEMAND_FRESH_SECONDS = 3600
 
 LEVEL_MAX = 200
+
+CLOCK_SKEW_SECONDS = 60             # a saved time this far ahead of now is still believed
 
 # Where a reading came from. "valve" covers a valve or an underfloor controller telling the
 # controller its demand (3150); "zone relay" is the controller's own 0008 to a zone's relay,
@@ -64,13 +72,16 @@ SOURCE_VALVE      = "valve"
 SOURCE_ZONE_RELAY = "zone relay"
 SOURCE_CONTROLLER = "controller"
 
-_VALVE_PREFIX      = "04:"   # HR92 / HR91 radiator valves (proven here)
+_VALVE_PREFIX      = "04:"   # HR92 / HR91 radiator valves
 _UFH_PREFIX        = "02:"   # HCE80 / HCC80 underfloor controllers (from the documents)
 _CONTROLLER_PREFIX = "01:"
 
-# Sender classes that have been seen on this house's radio for each opcode. Anything else is
-# built from the documents only, and the plugin says so once when it is first used.
-PROVEN_HERE = {(OPCODE_HEAT_DEMAND, _VALVE_PREFIX), (OPCODE_WINDOW, _VALVE_PREFIX)}
+# Sender classes whose reports have been seen working in a running plugin on this house.
+# None yet: the valves' 3150 and 12B0 packets were heard in a listen, but no open window has
+# been heard and the states have not been seen in a running plugin, so every kind is
+# "built from the documents, not yet proven" and the plugin says so once when it is first
+# used. Add a pair here only once it has been seen live.
+PROVEN_HERE = set()
 
 
 def _clean(payload_hex):
@@ -301,10 +312,11 @@ class ZoneHeatRegistry:
         return {"version": 1,
                 "zones": [{"src": s, "zone": z, **r} for (s, z), r in sorted(self._rec.items())]}
 
-    def load_dict(self, data, max_zones=12):
+    def load_dict(self, data, max_zones=12, now=None):
         """Restore from disk, skipping anything malformed. Returns the number restored."""
         if not isinstance(data, dict):
             return 0
+        now = time.time() if now is None else now
         loaded = 0
         for item in data.get("zones") or []:
             try:
@@ -324,7 +336,13 @@ class ZoneHeatRegistry:
                     rec[key] = value
                 for key in ("window_ts", "demand_ts", "relay_demand_ts"):
                     value = item.get(key)
-                    rec[key] = None if value is None else float(value)
+                    value = None if value is None else float(value)
+                    # A time that is not a finite number, or lies ahead of the clock by
+                    # more than a little skew, would keep a reading "fresh" for ever.
+                    if value is not None and (not math.isfinite(value)
+                                              or value > now + CLOCK_SKEW_SECONDS):
+                        raise ValueError(key)
+                    rec[key] = value
                 self._rec[(src, zone)] = rec
                 loaded += 1
             except (KeyError, TypeError, ValueError):
