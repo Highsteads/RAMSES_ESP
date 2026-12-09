@@ -7,6 +7,10 @@ nav_order: 12
 
 The newest version is at the top.
 
+## 1.20.2 — 9 December 2026
+
+While room temperatures were missing, the controller's one-room reply to **Request Zone Update** or **Send Status Request** counted as their return, so the plugin could say they were arriving again when they were not. Only the controller's own broadcast counts now. The reply still updates that room's temperature.
+
 ## 1.20.1 — 7 December 2026
 
 The **Heating indicator** on each zone (the state HomeKit shows as "Heating") now follows the valves.

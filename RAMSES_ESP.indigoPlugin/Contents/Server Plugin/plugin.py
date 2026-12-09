@@ -6,8 +6,8 @@
 #              the gateway ID and Evohome zone thermostats from the RAMSES-II radio
 #              message stream, and creates/updates Indigo custom devices for each zone.
 # Author:      CliveS & Claude Opus 5, Claude Opus 5.5, Claude Fable 5.2
-# Date:        07-12-2026 UK
-# Version:     1.20.1
+# Date:        09-12-2026 UK
+# Version:     1.20.2
 #
 # Release history: docs/changelog.md in the repository.
 
@@ -3369,9 +3369,12 @@ class Plugin(indigo.PluginBase):
             if self.debug:
                 self.logger.debug(f"30C9: Zone {zone_idx} = {temp_c:.2f}degC")
 
-            # A real room temperature from our controller: the feed _check_temp_feed watches.
+            # The feed _check_temp_feed watches is the controller's own broadcast (I). Its
+            # reply (RP) to Request Zone Update carries zone 00 only, and can arrive while
+            # the broadcast is still missing (1.20.2).
             heard_at = time.time()
-            self._last_ctl_temp_time = heard_at
+            if fields[1].strip() == "I":
+                self._last_ctl_temp_time = heard_at
             with self.pending_lock:
                 update = self._fresh_pending(zone_idx)
                 update["temp"]          = temp_c

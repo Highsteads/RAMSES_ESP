@@ -330,3 +330,45 @@ def test_a_rename_that_fails_does_not_claim_the_record_was_set_aside(feed, rp, m
     assert "(Expecting property name" in said[0], said[0]
     assert said[0].endswith("moved aside: read-only folder"), said[0]
     assert os.path.exists(path), "a failed move left the file where it was"
+
+
+# ==========================================================================
+# 1.20.2: a reply to a request is not the broadcast
+# ==========================================================================
+
+def _hear(plug, verb, payload="0007D0"):
+    plug._parse_ramses_message(
+        f"045 {verb:>2} --- {OURS} --:------ {OURS} 30C9 {len(payload) // 2:03d} {payload}",
+        "x")
+
+
+def test_a_reply_does_not_move_the_feed_clock_or_close_the_alert(feed, rp):
+    plug, clock, sent = feed
+    _hear(plug, "I")
+    stamped = plug._last_ctl_temp_time
+    _run(plug, clock, rp.TEMP_FEED_SILENT_SECONDS + 120)
+    _hear(plug, "RP")                                    # the answer to Request Zone Update
+    _run(plug, clock, 300)
+    assert plug._last_ctl_temp_time == stamped
+    assert plug._temp_feed_alerted is not None
+    assert [s["title"] for s in sent] == [rp.TITLE_TEMPS_LOST]
+
+
+def test_a_reply_still_updates_the_zone(feed):
+    plug, clock, _sent = feed
+    _hear(plug, "RP", "000834")
+    update = plug.pending_updates[0]
+    assert update["temp"] == 21.0 and update["temp_rx"] == clock[0]
+    assert plug._last_ctl_temp_time == 0.0
+
+
+def test_the_broadcast_updates_the_zone_and_closes_the_alert(feed, rp):
+    plug, clock, sent = feed
+    _hear(plug, "I")
+    _run(plug, clock, rp.TEMP_FEED_SILENT_SECONDS + 120)
+    _hear(plug, "I", "000834")
+    assert plug.pending_updates[0]["temp"] == 21.0
+    assert plug._last_ctl_temp_time == clock[0]
+    _run(plug, clock, 60)
+    assert plug._temp_feed_alerted is None
+    assert [s["title"] for s in sent] == [rp.TITLE_TEMPS_LOST, rp.TITLE_TEMPS_BACK]
