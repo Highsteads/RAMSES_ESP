@@ -8,7 +8,8 @@
 #              unknown. The gateway is never power-cycled for any of it.
 # Author:      CliveS & Claude Opus 5.5
 # Date:        10-12-2026
-# Version:     1.0
+# Version:     1.1  (10-12-2026: the audit's lows - start hold-off, in-memory spacing, a
+#              dropped link, the send lock, gateway_online None and a clock set back)
 
 import os
 import time
@@ -186,7 +187,8 @@ def test_a_new_spell_gets_four_more(feed, rp):
     assert len(_asks(plug)) == 5
 
 
-@pytest.mark.parametrize("state", ["mqtt", "subscribed", "offline", "unusable"])
+@pytest.mark.parametrize("state", ["mqtt", "subscribed", "offline", "online-unknown",
+                                   "unusable"])
 def test_no_ask_while_the_gateway_cannot_carry_it(feed, rp, state, monkeypatch):
     plug, clock, _sent = feed
     _hear(plug, "I")
@@ -199,6 +201,8 @@ def test_no_ask_while_the_gateway_cannot_carry_it(feed, rp, state, monkeypatch):
         plug.gateway_subscribed = False
     elif state == "offline":
         plug.gateway_online = False
+    elif state == "online-unknown":
+        plug.gateway_online = None                      # no status heard yet
     else:
         monkeypatch.setattr(plug, "_gateway_unusable", lambda: "it is busy")
     plug._probe_temp_feed(clock[0])
@@ -269,6 +273,7 @@ def test_the_interval_survives_a_restart(feed, rp):
     _stop(plug, clock, rp)
     asked_at = plug._temp_feed_probe_at
     again = _restarted(rp)
+    again._listening.note(asked_at, True)
     again._probe_temp_feed(asked_at + 600)
     assert _asks(again) == []
     again._probe_temp_feed(asked_at + rp.TEMP_FEED_PROBE_INTERVAL_SECONDS)
@@ -410,3 +415,135 @@ def test_an_ask_the_broker_refused_is_not_counted(feed, rp):
     clock[0] += rp.SETPOINT_SEND_GAP_SECONDS
     plug._probe_temp_feed(clock[0])
     assert plug._temp_feed_probes == 1
+
+
+# --------------------------------------------------------------------------
+# Audit of 1.21.0: the lows
+# --------------------------------------------------------------------------
+
+def test_after_a_start_nothing_is_asked_until_a_broadcast_period_is_listened(feed, rp):
+    plug, clock, _sent = feed
+    _stop(plug, clock, rp)
+    again = _restarted(rp)
+    start = clock[0] + rp.TEMP_FEED_PROBE_INTERVAL_SECONDS
+    again._listening.note(start, True)
+    again._probe_temp_feed(start + rp.TEMP_FEED_START_LISTEN_SECONDS - 1)
+    assert _asks(again) == []
+    assert again._temp_feed_word(start + rp.TEMP_FEED_START_LISTEN_SECONDS - 1) \
+        == rp.TEMP_FEED_UNKNOWN, "an alert kept from before the restart showed at once"
+    again._probe_temp_feed(start + rp.TEMP_FEED_START_LISTEN_SECONDS)
+    assert len(_asks(again)) == 1
+    assert again._temp_feed_word(start + rp.TEMP_FEED_START_LISTEN_SECONDS) \
+        == rp.TEMP_FEED_STOPPED
+
+
+def test_time_not_listening_does_not_count_towards_the_hold_off(feed, rp):
+    plug, clock, _sent = feed
+    _stop(plug, clock, rp)
+    again = _restarted(rp)
+    start = clock[0] + rp.TEMP_FEED_PROBE_INTERVAL_SECONDS
+    again._listening.note(start, True)
+    again._listening.note(start + 100, False)          # broker down for an hour
+    again._listening.note(start + 3700, True)
+    again._probe_temp_feed(start + 3800)
+    assert _asks(again) == []
+    again._probe_temp_feed(start + 3700 + rp.TEMP_FEED_START_LISTEN_SECONDS - 100)
+    assert len(_asks(again)) == 1
+
+
+def test_a_restart_loop_with_an_unwritable_record_asks_nothing(feed, rp, monkeypatch):
+    plug, clock, _sent = feed
+    _stop(plug, clock, rp)                              # the record is written once
+    def refuse(*_a, **_k):
+        raise OSError("disk full")
+    monkeypatch.setattr(rp, "_write_json_atomic", refuse)
+    total = 0
+    for n in range(30):                                 # a restart every 3 minutes
+        again = _restarted(rp)
+        t = clock[0] + rp.TEMP_FEED_PROBE_INTERVAL_SECONDS + n * 180
+        again._listening.note(t, True)
+        for step in range(0, 180, 5):
+            again._probe_temp_feed(t + step)
+        total += len(_asks(again))
+    assert total == 0
+
+
+def test_asks_stay_thirty_minutes_apart_when_the_alert_flaps_and_the_file_fails(
+        feed, rp, monkeypatch):
+    plug, clock, _sent = feed
+    monkeypatch.setattr(rp, "_write_json_atomic",
+                        lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+    plug._temp_feed_alerted = clock[0]
+    plug._probe_temp_feed(clock[0])
+    assert len(_asks(plug)) == 1
+    for _ in range(5):                                  # it closes and opens again
+        clock[0] += 120
+        plug._say_temp_feed_back(clock[0])
+        plug._temp_feed_alerted = clock[0]
+        plug._probe_temp_feed(clock[0])
+    assert len(_asks(plug)) == 1, "a closed alert let the next ask go early"
+    clock[0] = plug._temp_feed_last_ask - 0.5 + rp.TEMP_FEED_PROBE_INTERVAL_SECONDS
+    plug._probe_temp_feed(clock[0])
+    assert len(_asks(plug)) == 2
+
+
+def test_a_clock_set_back_between_runs_does_not_hold_the_ask(feed, rp):
+    plug, clock, _sent = feed
+    _stop(plug, clock, rp)
+    asked_at = plug._temp_feed_probe_at
+    again = _restarted(rp)
+    back = asked_at - 3600                              # the Mac's clock went back an hour
+    again._listening.note(back, True)
+    again._probe_temp_feed(back + rp.TEMP_FEED_START_LISTEN_SECONDS)
+    assert len(_asks(again)) == 1
+
+
+def test_a_clock_set_back_within_a_run_still_waits_thirty_minutes(feed, rp, monkeypatch):
+    plug, clock, _sent = feed
+    mono = [5000.0]
+    monkeypatch.setattr(rp.time, "monotonic", lambda: mono[0])
+    plug._temp_feed_alerted = clock[0]
+    plug._probe_temp_feed(clock[0])
+    assert len(_asks(plug)) == 1
+    mono[0] += 60
+    plug._probe_temp_feed(clock[0] - 3600)              # wall clock back an hour
+    assert len(_asks(plug)) == 1
+    mono[0] += rp.TEMP_FEED_PROBE_INTERVAL_SECONDS
+    plug._probe_temp_feed(clock[0] - 3600 + rp.TEMP_FEED_PROBE_INTERVAL_SECONDS)
+    assert len(_asks(plug)) == 2
+
+
+@pytest.mark.parametrize("how", ["reconnected", "still-down", "unsubscribed"])
+def test_a_link_dropped_while_waiting_is_not_called_unanswered(feed, rp, how):
+    plug, clock, _sent = feed
+    plug._temp_feed_alerted = clock[0]
+    plug._probe_temp_feed(clock[0])
+    asked = clock[0]
+    if how == "reconnected":
+        plug._mqtt_up_at = asked + 10
+    elif how == "still-down":
+        plug.mqtt_connected = False
+    else:
+        plug.gateway_subscribed = False
+    plug._probe_temp_feed(asked + rp.TEMP_FEED_PROBE_ANSWER_SECONDS)
+    assert not any("did not answer" in w for w in _warned(plug))
+    assert sum("could not be heard" in line for line in _info(plug)) == 1
+    assert plug._temp_feed_probe_wait is None
+
+
+def test_the_reconnect_stamps_the_link_time(feed, rp):
+    import conftest
+    plug, clock, _sent = feed
+    plug.gateway_subscribed = True
+    plug._on_connect(plug.mqtt_client, None, None, conftest.RC_SUCCESS)
+    assert plug._mqtt_up_at == clock[0]
+
+
+def test_the_ask_is_sent_under_the_setting_lock(feed, rp):
+    plug, clock, _sent = feed
+    held = []
+    plug.mqtt_client.publish.side_effect = \
+        lambda *a, **k: held.append(plug._setpoint_tx_lock._is_owned()) or MagicMock(rc=0)
+    plug._temp_feed_alerted = clock[0]
+    plug._probe_temp_feed(clock[0])
+    assert held == [True]

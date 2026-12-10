@@ -343,6 +343,12 @@ TEMP_FEED_FILENAME       = "temp_feed.json"
 TEMP_FEED_PROBE_INTERVAL_SECONDS = 1800
 TEMP_FEED_PROBES_PER_SPELL       = 4
 TEMP_FEED_PROBE_ANSWER_SECONDS   = 60
+# After the plugin starts, nothing is asked and temperatureFeed stays unknown until this much
+# time has been spent listening: more than one broadcast period (about 3 minutes, above), so a
+# broadcast that is still arriving has had its chance to be heard first. It also bounds the
+# asks if the record of them cannot be written and the plugin keeps restarting: one a start,
+# never sooner than this after it (audit of 1.21.0, lows 1 and 2).
+TEMP_FEED_START_LISTEN_SECONDS   = 240
 # The temperatureFeed state on every zone device: the controller's broadcast is arriving,
 # has stopped (the alert above is open), or cannot be judged (just started, broker or gateway
 # down, or no broadcast heard in the last 20 minutes without an alert yet).
@@ -554,6 +560,15 @@ class Plugin(indigo.PluginBase):
         self._temp_feed_probes      = 0     # main thread only
         self._temp_feed_probe_at    = 0.0   # main thread only
         self._temp_feed_probe_wait  = None  # main thread only
+        # The last ask's time.monotonic() in this run. Never reset when an alert closes and
+        # never taken from the file, so asks stay 30 minutes apart even if the file cannot be
+        # written or the alert opens and closes quickly (audit of 1.21.0, low 2).
+        self._temp_feed_last_ask    = None  # main thread only
+        # True once TEMP_FEED_START_LISTEN_SECONDS of listening have passed since start.
+        self._temp_feed_settled     = False # main thread only
+        # When the broker link last came up (time.time(), written by the MQTT thread), so an
+        # ask whose answer could not have been heard is not called unanswered (low 3).
+        self._mqtt_up_at            = 0.0
         self._last_ctl_temp_rp_time = 0.0
         # Last temperatureFeed WRITTEN per zone device ID, as for gatewayStatus.
         self._temp_feed_written     = {}
@@ -2289,6 +2304,7 @@ class Plugin(indigo.PluginBase):
         if self._stale_client(client):
             return
         if not reason_code.is_failure:
+            self._mqtt_up_at    = time.time()
             self.mqtt_connected = True
             # A new spell: the next drop or refusal is news again.
             self._link_said.clear()
@@ -2704,8 +2720,23 @@ class Plugin(indigo.PluginBase):
                     f"room temperature after {max(0, round(answered - waiting))} seconds, so it "
                     f"still hears the gateway. Only its own broadcast of the room temperatures "
                     f"is missing.")
+            elif now < waiting:
+                # The clock went back while waiting: the answer's time cannot be compared
+                # with the ask's, so it is not judged, and the next ask is not held for it.
+                self._temp_feed_probe_wait = None
+                self.logger.debug("The clock went back while waiting for the controller's "
+                                  "answer, so the answer was not judged")
             elif now - waiting >= TEMP_FEED_PROBE_ANSWER_SECONDS:
                 self._temp_feed_probe_wait = None
+                if (self._mqtt_up_at > waiting or not self.mqtt_connected
+                        or not self.gateway_subscribed):
+                    # The link to the broker dropped while waiting, so an answer may have
+                    # come and gone unheard. That says nothing about the controller.
+                    self.logger.info(
+                        f"The answer to the request for a room temperature from the Evohome "
+                        f"controller {self.controller_id} could not be heard, as the link to "
+                        f"the MQTT broker dropped while waiting for it.")
+                    return
                 self.logger.warning(
                     f"The Evohome controller {self.controller_id} did not answer the request "
                     f"for a room temperature within {TEMP_FEED_PROBE_ANSWER_SECONDS} seconds, "
@@ -2713,6 +2744,12 @@ class Plugin(indigo.PluginBase):
             else:
                 return
         if self._temp_feed_probes >= TEMP_FEED_PROBES_PER_SPELL:
+            return
+        if not self._temp_feed_listened_enough(now):
+            return
+        last_ask = self._temp_feed_last_ask
+        if (last_ask is not None
+                and time.monotonic() - last_ask < TEMP_FEED_PROBE_INTERVAL_SECONDS):
             return
         # A clock set back is not a reason to wait longer than the interval.
         if (self._temp_feed_probe_at
@@ -2725,20 +2762,24 @@ class Plugin(indigo.PluginBase):
             return
         if self._timetable_lock.locked():
             return
-        last_send = self._last_setpoint_send
-        mono = time.monotonic()
-        if last_send is not None and mono - last_send < SETPOINT_SEND_GAP_SECONDS - 1:
-            return
         gw_addr = self.gateway_id.replace("-", ":")
         msg_str = f"RQ --- {gw_addr} {self.controller_id} --:------ 30C9 001 00"
-        try:
-            sent = self._publish_raw(msg_str)
-        except Exception as exc:
-            self.logger.debug(f"Room-temperature request not sent: {exc}")
-            return
-        if not sent:
-            return
-        self._last_setpoint_send   = mono
+        # Under the setting queue's lock, as every other paced send is, so the spacing check
+        # and the send cannot interleave with a radiator setting (audit of 1.21.0, low 4).
+        with self._setpoint_tx_lock:
+            last_send = self._last_setpoint_send
+            mono = time.monotonic()
+            if last_send is not None and mono - last_send < SETPOINT_SEND_GAP_SECONDS - 1:
+                return
+            try:
+                sent = self._publish_raw(msg_str)
+            except Exception as exc:
+                self.logger.debug(f"Room-temperature request not sent: {exc}")
+                return
+            if not sent:
+                return
+            self._last_setpoint_send = mono
+        self._temp_feed_last_ask   = mono
         self._temp_feed_probes    += 1
         self._temp_feed_probe_at   = now
         self._temp_feed_probe_wait = now
@@ -2749,13 +2790,25 @@ class Plugin(indigo.PluginBase):
         self.logger.info(f"Asked the Evohome controller for a room temperature to see whether it "
                          f"still answers ({more}): {msg_str}")
 
+    def _temp_feed_listened_enough(self, now):
+        """True once TEMP_FEED_START_LISTEN_SECONDS have been spent listening since this run
+        started, and from then on. The listening clock is new each run, so all of it counts."""
+        if not self._temp_feed_settled:
+            if self._listening.listened(0.0, now) >= TEMP_FEED_START_LISTEN_SECONDS:
+                self._temp_feed_settled = True
+        return self._temp_feed_settled
+
     def _reset_temp_feed_probes(self):
         self._temp_feed_probes     = 0
         self._temp_feed_probe_at   = 0.0
         self._temp_feed_probe_wait = None
 
     def _temp_feed_word(self, now):
-        """The temperatureFeed value from what is known (1.21.0)."""
+        """The temperatureFeed value from what is known (1.21.0). Unknown until the plugin
+        has listened for one broadcast period since it started, even with an alert kept
+        from before a restart."""
+        if not self._temp_feed_listened_enough(now):
+            return TEMP_FEED_UNKNOWN
         if self._temp_feed_alerted is not None:
             return TEMP_FEED_STOPPED
         with self.pending_lock:
