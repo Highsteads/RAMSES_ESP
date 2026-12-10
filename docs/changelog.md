@@ -7,6 +7,17 @@ nav_order: 12
 
 The newest version is at the top.
 
+## 1.21.0 — 10 December 2026
+
+When the **Room temperatures have stopped arriving** alert is open, the plugin now finds out whether the Evohome controller still answers.
+
+- It asks the controller for a room temperature at once, then every 30 minutes, four times at most until the temperatures come back. The Event Log says whether each ask was answered within a minute.
+- An answer means the controller still hears the gateway and only its own broadcast is missing. No answer points at the controller itself or the radio path to it.
+- Each ask is one short radio message. It waits at least five seconds after a radiator setting and while the nightly timetable read is running, and is not sent while the gateway is offline or not hearing the controller. The count and the time of the last ask survive a restart.
+- The answer covers one room only and does not count as the temperatures coming back. The gateway is never restarted for any of this.
+- Each zone has a new **Room Temperatures** state: **Arriving**, **Stopped** (while the alert is open) or **Not known**. Use Indigo's **Device State Changed** trigger on it to act when the controller's temperatures stop.
+- Built here, not yet proven in a real outage: the controller is known to answer the ask while its broadcast is working (seen 7 December), but not while it is missing.
+
 ## 1.20.3 — 10 December 2026
 
 The **Request Zone Update** action and the guide now say what it does: the controller answers with zone 00 only, and broadcasts all its zones by itself every three minutes. The same is true of **Send Status Request** on any zone. The example radio addresses in the plugin are now made-up ones.

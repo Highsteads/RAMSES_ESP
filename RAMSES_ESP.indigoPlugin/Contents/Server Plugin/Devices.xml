@@ -120,6 +120,25 @@ The device address is the zone index (0-11).</Label>
 				<ControlPageLabel>Temperature Last Reported (seconds)</ControlPageLabel>
 			</State>
 
+			<!-- Whether the controller's own broadcast of room temperatures (I 30C9, about every
+			     3 minutes) is arriving (1.21.0). The same on every zone: it is one broadcast.
+			     "stopped" while the 20-minute "Room temperatures have stopped arriving" alert
+			     is open; "unknown" after a start until the first broadcast, while the broker
+			     link or the gateway is down, and once none has come for 20 minutes but the
+			     alert has not been raised. A reply to Request Zone Update never makes it
+			     "arriving". -->
+			<State id="temperatureFeed">
+				<ValueType>
+					<List>
+						<Option value="unknown">Not known</Option>
+						<Option value="arriving">Arriving</Option>
+						<Option value="stopped">Stopped</Option>
+					</List>
+				</ValueType>
+				<TriggerLabel>Room temperatures stopped or started arriving</TriggerLabel>
+				<ControlPageLabel>Room Temperatures</ControlPageLabel>
+			</State>
+
 			<!-- "true" or "false". THIS PLUGIN'S link to the MQTT broker: "false" when that
 			     link drops, "true" again with the next zone message. It does NOT follow the
 			     RAMSES-ESP gateway, and stays "true" when the gateway dies while the broker is

@@ -2,7 +2,7 @@
 
 **See and control your Honeywell Evohome heating from Indigo, locally over radio, with no Honeywell account or cloud.**
 
-**Version:** 1.20.3 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later, a RAMSES-ESP gateway and an MQTT broker
+**Version:** 1.21.0 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later, a RAMSES-ESP gateway and an MQTT broker
 
 **[Read the full guide](https://highsteads.github.io/RAMSES_ESP/)** — setting up, what everything means, and what to do when something goes wrong.
 
@@ -18,7 +18,7 @@ This plugin lets [Indigo](https://www.indigodomo.com) work with a **Honeywell Ev
 - **Reports on the radiator valves themselves** — the lowest battery in each zone, when a valve was last heard, and whether any has stopped answering — so a dead valve shows up in Indigo rather than as a cold room.
 - **Shows when a valve senses an open window, and how hard each zone is asking for heat,** from what the valves already tell the controller, so an Indigo trigger can act on a window opening and you can see which room is keeping the boiler busy.
 - **Shows when the boiler is being called for heat,** from the Evohome boiler relay (BDR91), as an on/off device with the controller's heat demand alongside.
-- **Tells you when the gateway goes offline,** when room temperatures stop arriving, or when the plugin loses its MQTT broker, through the Pushover plugin if you have it.
+- **Tells you when the gateway goes offline,** when room temperatures stop arriving, or when the plugin loses its MQTT broker, through the Pushover plugin if you have it. When the temperatures stop, it asks the controller whether it still answers and says so in the Event Log.
 - **Can switch the gateway off and on again** through a smart plug when it stays offline, and checks that the plug really switched.
 
 ## What it works with
@@ -40,6 +40,7 @@ This plugin lets [Indigo](https://www.indigodomo.com) work with a **Honeywell Ev
 | Heat demand from an underfloor heating controller (HCE80 or HCC80) | Built from the documents, not yet proven |
 | A zone's demand from the controller's own message to the zone's relay (0008), for zones with no valve reporting | Built from the documents, not yet proven |
 | A window report sent by the controller itself | Built from the documents, not yet proven |
+| Asking the controller for a temperature while its broadcast is missing (Room Temperatures state) | Built here, not yet proven in a real outage |
 
 If your system has one of the parts not yet proven, the plugin says so in the Event Log the first time it reads one. A note on the [Issues page](https://github.com/Highsteads/RAMSES_ESP/issues) saying whether it looked right would be very welcome.
 
@@ -58,6 +59,8 @@ If your system has one of the parts not yet proven, the plugin says so in the Ev
 The [full guide](https://highsteads.github.io/RAMSES_ESP/) goes through each step, explains every setting, and covers what to do if something does not work.
 
 ## What's new
+
+**v1.21.0** — While the **Room temperatures have stopped arriving** alert is open, the plugin asks the Evohome controller for a room temperature, at once and then every 30 minutes, four times at most, and the Event Log says whether it answered, so you can tell a controller that has stopped broadcasting from one the gateway can no longer reach. Each zone has a new **Room Temperatures** state (Arriving, Stopped or Not known) for triggers. The gateway is never restarted for it. Not yet proven in a real outage.
 
 **v1.20.3** — The **Request Zone Update** action and the guide now say what it does: the controller answers with zone 00 only, and broadcasts all its zones by itself every three minutes. The same is true of **Send Status Request** on any zone. The example radio addresses in the plugin are now made-up ones.
 

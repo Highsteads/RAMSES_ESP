@@ -76,7 +76,8 @@ def test_temperatures_stopping_while_the_controller_talks_is_said_once(feed, rp)
     _run(plug, clock, 3600)
     assert [s["title"] for s in sent] == [rp.TITLE_TEMPS_LOST]
     assert sent[0]["sender"] == "tempfeed" and sent[0]["kind"] == "offline"
-    assert len(_warned(plug)) == 1
+    # From 1.21.0 an unanswered ask adds a warning of its own; the stop is said once.
+    assert sum("sent no room temperatures" in w for w in _warned(plug)) == 1
     body = sent[0]["body"]
     assert "20 minutes" in body and body.endswith(".") and body.isascii()
 

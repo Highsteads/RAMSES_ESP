@@ -118,7 +118,7 @@ The gateway has been off the network for five minutes. Check its power and your 
 
 ## I got a "Room temperatures have stopped arriving" alert
 
-The Evohome controller is still being heard, but it has sent no room temperatures for 20 minutes, when it normally sends them about every three minutes. The 20 minutes count only time the plugin could hear the radio, and one room missing from the controller's broadcast does not count. The rooms in Indigo keep their last temperatures until new ones arrive. Settings still reach the controller, so the plugin refuses nothing and the watchdog leaves the gateway alone. If the temperatures do not come back, have a look at the controller. A **Room temperatures are arriving again** alert follows when they do.
+The Evohome controller is still being heard, but it has sent no room temperatures for 20 minutes, when it normally sends them about every three minutes. The 20 minutes count only time the plugin could hear the radio, and one room missing from the controller's broadcast does not count. The rooms in Indigo keep their last temperatures until new ones arrive. Settings still reach the controller, so the plugin refuses nothing and the watchdog leaves the gateway alone. While the alert is open the plugin asks the controller for a room temperature up to four times, 30 minutes apart, and the Event Log says whether it answered. If it answers, the controller hears the gateway and only its broadcast has stopped. If it does not, look at the controller first, then at where the gateway sits. The plugin never restarts the gateway for this. A **Room temperatures are arriving again** alert follows when they do come back.
 
 ## I got a "The heating plugin has lost its MQTT broker" alert
 
