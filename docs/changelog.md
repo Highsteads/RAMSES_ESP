@@ -13,6 +13,7 @@ When the **Room temperatures have stopped arriving** alert is open, the plugin n
 
 - It asks the controller for a room temperature at once, then every 30 minutes, four times at most until the temperatures come back. The Event Log says whether each ask was answered within a minute.
 - An answer means the controller still hears the gateway and only its own broadcast is missing. No answer points at the controller itself or the radio path to it.
+- After a plugin start it listens for four minutes before any ask, so a restart cannot send one before the controller has had a chance to broadcast, and asks stay at least 30 minutes apart even if the saved count cannot be written.
 - Each ask is one short radio message. It waits at least five seconds after a radiator setting and while the nightly timetable read is running, and is not sent while the gateway is offline or not hearing the controller. The count and the time of the last ask survive a restart.
 - The answer covers one room only and does not count as the temperatures coming back. The gateway is never restarted for any of this.
 - Each zone has a new **Room Temperatures** state: **Arriving**, **Stopped** (while the alert is open) or **Not known**. Use Indigo's **Device State Changed** trigger on it to act when the controller's temperatures stop.
