@@ -19,8 +19,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-OURS    = "01:091567"
-GATEWAY = "18:203052"
+OURS    = "01:200001"
+GATEWAY = "18:200002"
 _SP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
                    "RAMSES_ESP.indigoPlugin", "Contents", "Server Plugin")
 

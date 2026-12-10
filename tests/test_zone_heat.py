@@ -156,19 +156,19 @@ class TestZoneReport:
         assert report(f"061  I --- {VALVE_A} --:------ {CTL} 12B0 003 0CC800") is None
 
     def test_underfloor_controller_to_ours(self):
-        # RAMSES_RF code_3150.log: "I --- 02:000921 --:------ 01:191718 3150 002 06C4"
-        got = report(f"075  I --- 02:000921 --:------ {CTL} 3150 002 06C4")
+        # RAMSES_RF code_3150.log: "I --- 02:200001 --:------ 01:200004 3150 002 06C4"
+        got = report(f"075  I --- 02:200001 --:------ {CTL} 3150 002 06C4")
         assert got["zone"] == 6 and got["value"] == 98 and got["source"] == Z.SOURCE_VALVE
 
     def test_controller_zone_relay_demand(self):
-        # RAMSES_RF systems/_issue_1395_zone_0008: "I --- 01:115583 ... 0008 002 003E"
+        # RAMSES_RF systems/_issue_1395_zone_0008: "I --- 01:200002 ... 0008 002 003E"
         got = report(f"-54  I --- {CTL} --:------ {CTL} 0008 002 003E")
         assert got == {"kind": "demand", "src": CTL, "zone": 0, "value": 31,
                        "source": Z.SOURCE_ZONE_RELAY}
 
     def test_a_relay_answering_0008_is_not_a_zone(self):
-        # RAMSES_RF heating.py notes: "RP --- 13:109598 18:199952 --:------ 0008 002 00C8"
-        assert report("045 RP --- 13:109598 18:199952 --:------ 0008 002 00C8") is None
+        # RAMSES_RF heating.py notes: "RP --- 13:200001 18:200001 --:------ 0008 002 00C8"
+        assert report("045 RP --- 13:200001 18:200001 --:------ 0008 002 00C8") is None
 
     def test_controller_window_report(self):
         # RAMSES_RF protocol schema: the controller sends 12B0 as I and RP
@@ -204,7 +204,7 @@ class TestZoneReportProblem:
         assert Z.zone_report_problem(split(REC_30C9_SELF), "0007A5", "30C9", CTL) is None
 
     def test_an_underfloor_array_is_known_and_not_a_problem(self):
-        line = f"059  I --- 02:044446 --:------ {CTL} 3150 010 000001AE02000300040A"
+        line = f"059  I --- 02:200002 --:------ {CTL} 3150 010 000001AE02000300040A"
         assert Z.zone_report_problem(split(line), payload(line), "3150", CTL) is None
 
     def test_never_raises(self):
@@ -252,7 +252,7 @@ class TestRegistry:
     def test_only_a_valve_can_set_a_window_for_the_controller(self):
         # ramses_rf has the controller itself and the valves speaking 12B0; an underfloor
         # controller (02:) or any other device (34: a room thermostat) is not read.
-        for other in ("02:000921", "34:111222", "13:109598", "18:199952"):
+        for other in ("02:200001", "34:111222", "13:200001", "18:200001"):
             line = f"076  I --- {other} --:------ {CTL} 12B0 003 04C800"
             assert report(line) is None, other
             reg = Z.ZoneHeatRegistry()
@@ -378,7 +378,7 @@ def test_nothing_is_called_proven_here_yet():
     # documents, not yet proven" until that changes.
     assert not Z.proven_here("3150", VALVE_A)
     assert not Z.proven_here("12B0", VALVE_A)
-    assert not Z.proven_here("3150", "02:000921")
+    assert not Z.proven_here("3150", "02:200001")
     assert not Z.proven_here("0008", CTL)
     assert not Z.proven_here("12B0", CTL)
 
@@ -460,7 +460,7 @@ class TestPluginWiring:
 
     def test_an_unproven_sender_is_said_once(self, wired):
         plug, _ = wired
-        line = f"075  I --- 02:000921 --:------ {CTL} 3150 002 03C4"
+        line = f"075  I --- 02:200001 --:------ {CTL} 3150 002 03C4"
         plug._parse_ramses_message(line, "ts")
         plug._parse_ramses_message(line, "ts")
         said = [m for m in infos(plug) if "not yet been proven" in m]

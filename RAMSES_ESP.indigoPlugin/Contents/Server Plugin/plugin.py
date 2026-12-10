@@ -6,8 +6,8 @@
 #              the gateway ID and Evohome zone thermostats from the RAMSES-II radio
 #              message stream, and creates/updates Indigo custom devices for each zone.
 # Author:      CliveS & Claude Opus 5, Claude Opus 5.5, Claude Fable 5.2
-# Date:        09-12-2026 UK
-# Version:     1.20.2
+# Date:        10-12-2026 UK
+# Version:     1.20.3
 #
 # Release history: docs/changelog.md in the repository.
 
@@ -200,7 +200,7 @@ ZONE_MODE_COUNTDOWN    = 0x03          # countdown override (for a number of min
 ZONE_MODE_TEMPORARY    = 0x04          # temporary override (until a date and time)
 
 # A temporary override holds the setpoint until a time, then the zone goes back to the
-# Evohome timetable by itself. PROVEN LIVE 28-09-2026 on controller 01:091567: a W 2349
+# Evohome timetable by itself. PROVEN LIVE 28-09-2026 on controller 01:200001: a W 2349
 # 013 with mode 04 was echoed at once, and when it ran out the controller broadcast
 # I 2349 007 ...00FFFFFF (schedule) with the timetable setpoint. The lapse came at
 # 19:21:01 for an until of 19:22, so this controller's clock runs about a minute fast.
@@ -1090,8 +1090,8 @@ class Plugin(indigo.PluginBase):
             )
 
         # Validate and auto-correct the gateway ID field.
-        # Valid format: NN:NNNNNN (e.g. "18:203052"). Empty = auto-discover.
-        # If the user typed it multiple times (e.g. "18:20305218:20305218:..."),
+        # Valid format: NN:NNNNNN (e.g. "18:200002"). Empty = auto-discover.
+        # If the user typed it multiple times (e.g. "18:20000218:20000218:..."),
         # try to extract the first valid segment automatically.
         raw_gw = values_dict.get("discovered_gateway_id", "").strip()
         if raw_gw:
@@ -1100,7 +1100,7 @@ class Plugin(indigo.PluginBase):
                 values_dict["discovered_gateway_id"] = clean
             else:
                 errors_dict["discovered_gateway_id"] = (
-                    "Gateway ID must be in format NN:NNNNNN (e.g. 18:203052). "
+                    "Gateway ID must be in format NN:NNNNNN (e.g. 18:200002). "
                     "Clear the field to let the plugin discover it automatically."
                 )
         else:
@@ -1991,7 +1991,10 @@ class Plugin(indigo.PluginBase):
                           f"{len(changed)} changed, {len(failed)} could not be read")
 
     def action_request_zone_update(self, plugin_action=None):
-        """Ask the controller for its zone temperatures now (RQ 30C9).
+        """Ask the controller for a temperature now (RQ 30C9).
+
+        It answers with zone 00 only; all zones come in its own broadcast every
+        three minutes.
 
         Says "Zone update requested" only once the broker has taken the request
         (07-12-2026, finding 98). The line used to follow the send whether or not anything
@@ -3390,7 +3393,7 @@ class Plugin(indigo.PluginBase):
         Payload: same 3-byte block structure as 30C9.
 
         Only the controller's broadcast is taken. The valves send 2309 to the
-        controller as well (captured 28-09-2026: I --- 04:254001 --:------ 01:091567
+        controller as well (captured 28-09-2026: I --- 04:200004 --:------ 01:200001
         2309 003 040320), reporting what THEY hold - which, just after a change, is the
         old value. Until 1.11.0 those flicked setpointHeat back to it.
         """
@@ -4945,7 +4948,7 @@ class Plugin(indigo.PluginBase):
         """Return the first valid RAMSES gateway address (NN:NNNNNN) found in raw, or "".
 
         Handles the corruption where the id was typed several times with no separator, e.g.
-        "18:20305218:203052" -> "18:203052" (the (?!\\d) keeps the segment NOT followed by a
+        "18:20000218:200002" -> "18:200002" (the (?!\\d) keeps the segment NOT followed by a
         digit; ':' isn't a word char so \\b can't be used). Shared by _read_prefs and
         validatePrefsConfigUi so the two can never drift apart.
         """
@@ -5920,7 +5923,7 @@ class Plugin(indigo.PluginBase):
             )
 
         # Extract gateway ID. The shared sanitiser handles corruption where the id was typed
-        # multiple times so Indigo stored "18:20305218:20305218:..." with no whitespace.
+        # multiple times so Indigo stored "18:20000218:20000218:..." with no whitespace.
         ctrl = str(prefs.get("controller_id", "")).strip()
         if re.match(r"^01:\d{6}$", ctrl):
             self.controller_id = ctrl

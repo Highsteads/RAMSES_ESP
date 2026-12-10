@@ -35,7 +35,7 @@ RELAY_SYNC = "060  I --- 13:123456 --:------ 13:123456 3B00 002 00C8"
 CTRL_SYNC  = "043  I --- 01:123456 --:------ 01:123456 3B00 002 FCC8"
 CTRL_HEAT  = "043  I --- 01:123456 --:------ 01:123456 3150 002 FC{lvl}"
 CTRL_RELAY = "043  I --- 01:123456 --:------ 01:123456 0008 002 FC{lvl}"
-TRV_DEMAND = "050  I --- 04:124335 --:------ 01:123456 3150 002 03{lvl}"
+TRV_DEMAND = "050  I --- 04:200001 --:------ 01:123456 3150 002 03{lvl}"
 # Our controller asking our relay for its state: what makes a relay ours (finding 92).
 CTRL_ASKS  = "045 RQ --- 01:123456 13:123456 --:------ 3EF0 001 00"
 

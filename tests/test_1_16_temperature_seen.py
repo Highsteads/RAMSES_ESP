@@ -14,7 +14,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-OURS = "01:091567"
+OURS = "01:200001"
 BUNDLE = os.path.join(os.path.dirname(__file__), "..", "RAMSES_ESP.indigoPlugin",
                       "Contents", "Server Plugin")
 

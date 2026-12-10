@@ -82,11 +82,11 @@ def parse_battery(payload_hex):
     battery percentage out of somebody else's field.
 
     PROVEN AGAINST THIS HARDWARE 13-09-2026. Four 1060 packets captured off the broker
-    from 04:254255 (Bedroom 1) in a 20-minute read-only capture, 72 RAMSES messages
+    from 04:200005 (Bedroom 1) in a 20-minute read-only capture, 72 RAMSES messages
     seen in the window so silence would have been meaningful:
 
-        074  I --- 04:254255 --:------ 01:091567 1060 003 016401
-        074  I --- 04:254255 --:------ 04:254255 1060 003 006401
+        074  I --- 04:200005 --:------ 01:200001 1060 003 016401
+        074  I --- 04:200005 --:------ 04:200005 1060 003 006401
 
     Byte 0 is the zone index when the packet is addressed to the CONTROLLER (01 =
     zone 1) and 00 when the valve addresses itself — the attribution rule in

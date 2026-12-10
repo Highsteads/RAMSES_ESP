@@ -50,7 +50,7 @@ def _infos(plug):
     ("045  W --- 01:123456 13:555555 --:------ 0008 002 FCC8", ("01:123456", "13:555555")),
     ("060  I --- 13:555555 --:------ 13:555555 3EF0 003 0000FF", None),   # a broadcast
     ("043  I --- 01:123456 --:------ 01:123456 3B00 002 FCC8", None),
-    ("050  I --- 04:124335 --:------ 01:123456 3150 002 0300", None),     # a valve
+    ("050  I --- 04:200001 --:------ 01:123456 3150 002 0300", None),     # a valve
 ])
 def test_which_frames_pair_a_controller_with_a_relay(frame, addr):
     assert R.relay_controller_pair(frame.split()) == addr

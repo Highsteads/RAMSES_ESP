@@ -16,10 +16,10 @@ from unittest.mock import MagicMock
 
 import pytest
 
-OURS    = "01:091567"
+OURS    = "01:200001"
 THEIRS  = "01:999999"
-VALVE   = "04:254001"
-GATEWAY = "18:203052"
+VALVE   = "04:200004"
+GATEWAY = "18:200002"
 
 _SP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
                    "RAMSES_ESP.indigoPlugin", "Contents", "Server Plugin")
@@ -360,7 +360,7 @@ def test_a_valve_does_not_end_a_controller_silence_but_the_controller_does(plug)
     now = _ctl_silent_ready(plug)
     plug._check_gateway_deaf(now)
     plug.gateway_alert_sent = True
-    plug._handle_rx_message('{"msg": "070 I --- 04:254001 --:------ %s 3150 002 0400"}' % OURS)
+    plug._handle_rx_message('{"msg": "070 I --- 04:200004 --:------ %s 3150 002 0400"}' % OURS)
     assert plug.gateway_deaf is True
     assert plug.pending_gateway_alert is None
     plug._handle_rx_message('{"msg": "062 I --- %s --:------ %s 1F09 003 FF0730"}' % (OURS, OURS))
@@ -394,7 +394,7 @@ def test_a_radio_deaf_spell_still_ends_on_any_message(plug):
     plug.controller_id = OURS
     plug._check_gateway_deaf(now)
     assert plug._deaf_reason == "radio"
-    plug._handle_rx_message('{"msg": "070 I --- 04:254001 --:------ %s 3150 002 0400"}' % OURS)
+    plug._handle_rx_message('{"msg": "070 I --- 04:200004 --:------ %s 3150 002 0400"}' % OURS)
     assert plug.gateway_deaf is False
 
 

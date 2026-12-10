@@ -7,6 +7,10 @@ nav_order: 12
 
 The newest version is at the top.
 
+## 1.20.3 — 10 December 2026
+
+The **Request Zone Update** action and the guide now say what it does: the controller answers with zone 00 only, and broadcasts all its zones by itself every three minutes. The same is true of **Send Status Request** on any zone. The example radio addresses in the plugin are now made-up ones.
+
 ## 1.20.2 — 9 December 2026
 
 While room temperatures were missing, the controller's one-room reply to **Request Zone Update** or **Send Status Request** counted as their return, so the plugin could say they were arriving again when they were not. Only the controller's own broadcast counts now. The reply still updates that room's temperature.

@@ -34,7 +34,7 @@ def reading(plug, monkeypatch):
     """A plug whose 'radio' answers zone 1 from the published sample; other zones are
     silent unless a test says otherwise."""
     plug.gateway_id = "18:000001"
-    plug.controller_id = "01:145038"
+    plug.controller_id = "01:200003"
     plug.mqtt_connected = True
     trouble = {}
 
@@ -44,7 +44,7 @@ def reading(plug, monkeypatch):
         if zone in trouble:
             raise trouble[zone]
         if zone == 1:
-            fields = ["042", "RP", "---", "01:145038", "18:000001", "--:------", "0404", "048",
+            fields = ["042", "RP", "---", "01:200003", "18:000001", "--:------", "0404", "048",
                       SAMPLE[frag - 1]]
             plug._note_timetable_reply(fields, SAMPLE[frag - 1])
         return True
@@ -135,7 +135,7 @@ def test_every_zone_read_today_is_not_read_again(plug, rp, monkeypatch):
 @pytest.fixture
 def ready(plug, monkeypatch):
     plug.gateway_id = "18:000001"
-    plug.controller_id = "01:145038"
+    plug.controller_id = "01:200003"
     plug.mqtt_connected = True
     plug.gateway_subscribed = True
     plug.gateway_online = True
@@ -211,7 +211,7 @@ def test_a_blank_oldest_date_is_looked_up_once_not_every_pass(plug, rp, monkeypa
             return dict.__getitem__(self, key)
 
     monkeypatch.setattr(rp.indigo, "devices", Counting(rp.indigo.devices), raising=False)
-    plug.gateway_id, plug.controller_id = "18:000001", "01:145038"
+    plug.gateway_id, plug.controller_id = "18:000001", "01:200003"
     plug.mqtt_connected, plug.gateway_subscribed, plug.gateway_online = True, True, True
     monkeypatch.setattr(plug, "_read_timetables_worker", lambda zones: None)
     now = datetime(2026, 10, 5, 10, 0)

@@ -15,8 +15,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-OURS    = "01:091567"
-GATEWAY = "18:203052"
+OURS    = "01:200001"
+GATEWAY = "18:200002"
 
 
 class FakeZone:

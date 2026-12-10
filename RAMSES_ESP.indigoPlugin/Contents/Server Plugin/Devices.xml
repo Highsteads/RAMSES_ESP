@@ -82,7 +82,7 @@ The device address is the zone index (0-11).</Label>
 				<ControlPageLabel>Override Ends</ControlPageLabel>
 			</State>
 
-			<!-- Evohome controller device address e.g. 01:091567 -->
+			<!-- Evohome controller device address e.g. 01:200001 -->
 			<State id="zoneControllerId">
 				<ValueType>String</ValueType>
 				<TriggerLabel>Controller ID changed</TriggerLabel>

@@ -33,7 +33,7 @@ NOW = 1_000_000.0
 MAX_ZONES = 12
 
 
-def fields(src, dev2="--:------", dev3="01:091567", code="3150"):
+def fields(src, dev2="--:------", dev3="01:200001", code="3150"):
     """A RAMSES message split the way the plugin splits it."""
     return ["---", "I", "---", src, dev2, dev3, code, "002", ""]
 
@@ -82,23 +82,23 @@ class TestZoneAttribution:
     """Byte 0 is the zone ONLY on a packet addressed to the controller."""
 
     def test_a_packet_to_the_controller_carries_its_zone(self):
-        assert T.trv_zone_from_fields(fields("04:254255"), "0100", MAX_ZONES) == 1
-        assert T.trv_zone_from_fields(fields("04:164295"), "090000", MAX_ZONES) == 9
+        assert T.trv_zone_from_fields(fields("04:200005"), "0100", MAX_ZONES) == 1
+        assert T.trv_zone_from_fields(fields("04:200002"), "090000", MAX_ZONES) == 9
 
     def test_a_self_addressed_packet_carries_no_zone(self):
         # A valve's own 30C9 is 04:x -> 04:x with byte 0 = 00 whatever the zone. Reading
         # it would file every such valve under zone 0.
-        f = fields("04:254001", dev2="--:------", dev3="04:254001", code="30C9")
+        f = fields("04:200004", dev2="--:------", dev3="04:200004", code="30C9")
         assert T.trv_zone_from_fields(f, "00072E", MAX_ZONES) is None
 
     def test_a_packet_from_the_controller_is_not_a_valve_packet(self):
-        f = fields("01:091567", dev3="01:091567", code="30C9")
+        f = fields("01:200001", dev3="01:200001", code="30C9")
         assert T.trv_zone_from_fields(f, "000866", MAX_ZONES) is None
 
     def test_a_domain_code_is_not_a_zone(self):
         # 0xF9 CH / 0xFA DHW / 0xFC boiler relay ride in the same byte.
         for dom in ("F900", "FA00", "FC00"):
-            assert T.trv_zone_from_fields(fields("04:254255"), dom, MAX_ZONES) is None
+            assert T.trv_zone_from_fields(fields("04:200005"), dom, MAX_ZONES) is None
 
     def test_the_last_real_zone_is_accepted_and_the_next_is_not(self):
         assert T.trv_zone_from_fields(fields("04:1"), "0B00", MAX_ZONES) == 11
@@ -109,8 +109,8 @@ class TestZoneAttribution:
         assert T.trv_zone_from_fields(fields("04:1"), "Z", MAX_ZONES) is None
 
     def test_trv_source(self):
-        assert T.trv_source(fields("04:254255")) == "04:254255"
-        assert T.trv_source(fields("01:091567")) is None
+        assert T.trv_source(fields("04:200005")) == "04:200005"
+        assert T.trv_source(fields("01:200001")) is None
         assert T.trv_source(["---", "I"]) is None
 
 
@@ -138,7 +138,7 @@ class TestRecording:
 
     def test_a_non_valve_address_is_ignored(self):
         r = T.TrvRegistry()
-        r.record("01:091567", NOW, zone=1)
+        r.record("01:200001", NOW, zone=1)
         assert r.addresses() == []
 
 
@@ -863,7 +863,7 @@ class TestAZoneWhoseValveWasNeverHeard:
     def test_a_valve_that_is_answering_is_untouched_by_any_of_this(
             self, rp, plug, monkeypatch):
         dev = self._plug(rp, plug, monkeypatch, listening_ago=7 * HOUR)
-        plug.trv.record("04:253997", time.time(), zone=8, battery_pct=100, battery_low=False)
+        plug.trv.record("04:200003", time.time(), zone=8, battery_pct=100, battery_low=False)
         plug._publish_trv_states()
         # An answering valve CLEARS the error state (writes ""), which is not the same
         # as never touching it — the accusation is what must not appear.

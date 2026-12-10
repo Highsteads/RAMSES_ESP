@@ -61,13 +61,13 @@ def test_encode_clamps_negative_to_zero(rp):
 # --------------------------------------------------------------------------
 
 def test_gw_valid(rp):
-    assert rp.Plugin._sanitise_gateway_id("18:203052") == "18:203052"
+    assert rp.Plugin._sanitise_gateway_id("18:200002") == "18:200002"
 
 def test_gw_corrupted_double(rp):
-    assert rp.Plugin._sanitise_gateway_id("18:20305218:203052") == "18:203052"
+    assert rp.Plugin._sanitise_gateway_id("18:20000218:200002") == "18:200002"
 
 def test_gw_whitespace(rp):
-    assert rp.Plugin._sanitise_gateway_id("  18:203052  ") == "18:203052"
+    assert rp.Plugin._sanitise_gateway_id("  18:200002  ") == "18:200002"
 
 def test_gw_garbage(rp):
     assert rp.Plugin._sanitise_gateway_id("not-an-id") == ""

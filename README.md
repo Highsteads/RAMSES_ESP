@@ -2,7 +2,7 @@
 
 **See and control your Honeywell Evohome heating from Indigo, locally over radio, with no Honeywell account or cloud.**
 
-**Version:** 1.20.2 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later, a RAMSES-ESP gateway and an MQTT broker
+**Version:** 1.20.3 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later, a RAMSES-ESP gateway and an MQTT broker
 
 **[Read the full guide](https://highsteads.github.io/RAMSES_ESP/)** — setting up, what everything means, and what to do when something goes wrong.
 
@@ -58,6 +58,8 @@ If your system has one of the parts not yet proven, the plugin says so in the Ev
 The [full guide](https://highsteads.github.io/RAMSES_ESP/) goes through each step, explains every setting, and covers what to do if something does not work.
 
 ## What's new
+
+**v1.20.3** — The **Request Zone Update** action and the guide now say what it does: the controller answers with zone 00 only, and broadcasts all its zones by itself every three minutes. The same is true of **Send Status Request** on any zone. The example radio addresses in the plugin are now made-up ones.
 
 **v1.20.2** — While room temperatures were missing, the controller's one-room reply to **Request Zone Update** or **Send Status Request** counted as their return, so the plugin could say they were arriving again when they were not. Only the controller's own broadcast counts now. The reply still updates that room's temperature.
 

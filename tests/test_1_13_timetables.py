@@ -124,7 +124,7 @@ class FakeZone:
 def reading(plug, monkeypatch):
     """A plug whose 'radio' answers each RQ 0404 from the published sample."""
     plug.gateway_id = "18:000001"
-    plug.controller_id = "01:145038"
+    plug.controller_id = "01:200003"
     plug.mqtt_connected = True
     sent = []
 
@@ -133,7 +133,7 @@ def reading(plug, monkeypatch):
         payload = msg.split()[-1]
         zone, frag = int(payload[0:2], 16), int(payload[10:12], 16)
         if zone == 1:
-            fields = ["042", "RP", "---", "01:145038", "18:000001", "--:------", "0404", "048",
+            fields = ["042", "RP", "---", "01:200003", "18:000001", "--:------", "0404", "048",
                       SAMPLE[frag - 1]]
             plug._note_timetable_reply(fields, SAMPLE[frag - 1])
         return True
@@ -164,7 +164,7 @@ def test_a_zone_that_never_answers_is_reported_not_hung(reading):
 
 def test_replies_are_ignored_when_no_read_is_running(reading):
     plug, _sent = reading
-    fields = ["042", "RP", "---", "01:145038", "18:000001", "--:------", "0404", "048", SAMPLE[0]]
+    fields = ["042", "RP", "---", "01:200003", "18:000001", "--:------", "0404", "048", SAMPLE[0]]
     plug._note_timetable_reply(fields, SAMPLE[0])
     assert plug._timetable_replies.empty()
 

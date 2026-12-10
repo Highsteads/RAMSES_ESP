@@ -15,8 +15,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-OURS    = "01:091567"
-GATEWAY = "18:203052"
+OURS    = "01:200001"
+GATEWAY = "18:200002"
 
 # Sent at 19:19:45 and honoured; the controller's schedule broadcast when it ran out.
 LIVE_SENT     = "07035204FFFFFF16131C0907EA"

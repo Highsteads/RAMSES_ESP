@@ -38,7 +38,7 @@ If the plugin cannot reach the gateway when you ask for a read, because the gate
 
 ## Asking for fresh temperatures
 
-Indigo's **Send Status Request** on a zone, and the plugin's own **Request Zone Update** action, both ask the Evohome controller to send its zone temperatures now, rather than waiting for its next regular broadcast. **Request Zone Update** is not tied to a zone, so you do not choose a device for it. The Event Log says *Zone update requested* once the request has gone out. If it cannot go out, because the gateway is offline for example, the Event Log says why instead.
+Indigo's **Send Status Request** on a zone, and the plugin's own **Request Zone Update** action, both ask the Evohome controller for a temperature now. The controller answers with zone 00 only, whichever zone you picked. It broadcasts the temperatures of all its zones by itself every three minutes, so to see the other zones you wait for the next broadcast. **Request Zone Update** is not tied to a zone, so you do not choose a device for it. The Event Log says *Zone update requested* once the request has gone out. If it cannot go out, because the gateway is offline for example, the Event Log says why instead.
 
 ## Triggers
 

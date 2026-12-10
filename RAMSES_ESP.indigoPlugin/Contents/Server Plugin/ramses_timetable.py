@@ -8,7 +8,7 @@
 # Date:        29-09-2026
 # Version:     1.0
 #
-# PROVEN LIVE 29-09-2026 on controller 01:091567, all 12 zones, and cross-checked against
+# PROVEN LIVE 29-09-2026 on controller 01:200001, all 12 zones, and cross-checked against
 # ramses_rf's ScheduleFragmentPayload / ScheduleSwitchpointPayload:
 #   RQ --- 18:gw 01:ctl --:------ 0404 007 ZZ200008 00 NN TT   (TT = 00 on the first ask)
 #   RP --- 01:ctl 18:gw --:------ 0404 LLL ZZ200008 len NN TT <fragment>
