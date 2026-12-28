@@ -351,3 +351,61 @@ def test_a_refusal_the_caller_says_is_not_marked_as_said_by_the_function(zone):
     assert (ok, reason) == (False, "the device has no zone number")
     assert bad.id not in plug._zone_number_said
     assert _says_bad_zone(plug) == []
+
+
+# ==========================================================================
+# A temperature that is not a finite number is refused, never bounded
+# ==========================================================================
+# min() and max() turned "nan" and "inf" into a real setting of 8 or 35 degrees.
+
+NOT_FINITE = ["nan", "NaN", "-nan", "inf", "-inf", "Infinity", "1e999"]
+
+
+def _nothing_sent(plug):
+    return (plug.mqtt_client.publish.call_count == 0 and plug.pending_setpoints == {}
+            and plug._sent_log == {} and plug._sent_history == {})
+
+
+@pytest.mark.parametrize("text", NOT_FINITE)
+def test_a_timed_setting_that_is_not_finite_is_refused_with_one_line(zone, text):
+    plug, dev = zone
+    got = plug.action_set_temporary_setpoint(_action(dev, setpoint=text, minutes="60"), dev)
+    assert got == {"accepted": False, "reason": "the setpoint is not a number"}
+    assert _nothing_sent(plug)
+    said = [c.args[0] for c in plug.logger.error.call_args_list]
+    assert len(said) == 1 and dev.name in said[0] and f"'{text}'" in said[0], said
+    assert _warnings(plug) == []
+
+
+@pytest.mark.parametrize("kind", ["SetHeatSetpoint", "IncreaseHeatSetpoint",
+                                  "DecreaseHeatSetpoint"])
+@pytest.mark.parametrize("text", NOT_FINITE)
+def test_an_indigo_setting_that_is_not_finite_is_refused_with_one_line(zone, rp, kind, text):
+    plug, dev = zone
+    plug.actionControlThermostat(_thermostat(rp, kind, text), dev)
+    assert _nothing_sent(plug)
+    said = _warnings(plug)
+    assert len(said) == 1 and dev.name in said[0] and "not a number" in said[0], said
+    assert plug.logger.error.call_count == 0
+
+
+def test_a_step_from_a_reported_setting_that_is_not_finite_is_refused(zone, rp):
+    plug, dev = zone
+    dev.heatSetpoint = float("nan")
+    plug.actionControlThermostat(_thermostat(rp, "IncreaseHeatSetpoint", 1.0), dev)
+    assert _nothing_sent(plug)
+
+
+def test_a_setting_on_its_way_is_kept_when_one_that_is_not_finite_follows(zone, rp):
+    plug, dev = zone
+    plug.actionControlThermostat(_thermostat(rp, "SetHeatSetpoint", 21.0), dev)
+    plug.actionControlThermostat(_thermostat(rp, "SetHeatSetpoint", float("nan")), dev)
+    assert plug.pending_setpoints[7]["sp"] == 21.0
+    assert plug.mqtt_client.publish.call_count == 1
+
+
+@pytest.mark.parametrize("value, sent", [(3.0, 8.0), (50.0, 35.0)])
+def test_a_real_number_out_of_range_is_still_bounded(zone, rp, value, sent):
+    plug, dev = zone
+    plug.actionControlThermostat(_thermostat(rp, "SetHeatSetpoint", value), dev)
+    assert plug.pending_setpoints[7]["sp"] == sent

@@ -2,7 +2,7 @@
 
 **See and control your Honeywell Evohome heating from Indigo, locally over radio, with no Honeywell account or cloud.**
 
-**Version:** 1.21.0 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later, a RAMSES-ESP gateway and an MQTT broker
+**Version:** 1.21.1 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later, a RAMSES-ESP gateway and an MQTT broker
 
 **[Read the full guide](https://highsteads.github.io/RAMSES_ESP/)** — setting up, what everything means, and what to do when something goes wrong.
 
@@ -59,6 +59,8 @@ If your system has one of the parts not yet proven, the plugin says so in the Ev
 The [full guide](https://highsteads.github.io/RAMSES_ESP/) goes through each step, explains every setting, and covers what to do if something does not work.
 
 ## What's new
+
+**v1.21.1** — A temperature that is not a real number, such as `nan` or `inf`, is now refused with a line in the log. Before, it was sent to Evohome as 8 or 35 degrees.
 
 **v1.21.0** — While the **Room temperatures have stopped arriving** alert is open, the plugin asks the Evohome controller for a room temperature, at once and then every 30 minutes, four times at most, and the Event Log says whether it answered, so you can tell a controller that has stopped broadcasting from one the gateway can no longer reach. Each zone has a new **Room Temperatures** state (Arriving, Stopped or Not known) for triggers. The gateway is never restarted for it. Not yet proven in a real outage.
 

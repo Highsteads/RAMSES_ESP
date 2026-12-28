@@ -5,9 +5,9 @@
 #              Connects to RAMSES-ESP wireless HVAC gateway via MQTT, auto-discovers
 #              the gateway ID and Evohome zone thermostats from the RAMSES-II radio
 #              message stream, and creates/updates Indigo custom devices for each zone.
-# Author:      CliveS & Claude Opus 5, Claude Opus 5.5, Claude Fable 5.2
-# Date:        10-12-2026 UK
-# Version:     1.21.0
+# Author:      CliveS & Claude Opus 5, Claude Opus 5.5, Claude Fable 5.2; Claude Opus 5.6 (1.21.1)
+# Date:        28-12-2026 UK
+# Version:     1.21.1
 #
 # Release history: docs/changelog.md in the repository.
 
@@ -23,6 +23,7 @@ except ImportError:
     PAHO_AVAILABLE = False
 
 import json
+import math
 import queue
 import re
 import tempfile
@@ -396,6 +397,7 @@ SETPOINT_FORGET_SECONDS = 1800
 SETPOINT_MATCH_C        = 0.26
 # The reason given when a device's address is not a zone number (callers compare against it).
 NO_ZONE_NUMBER = "the device has no zone number"
+NOT_A_TEMPERATURE = "the setpoint is not a number"
 # A refusal's reason in the words the Event Log uses. EvoHomeControl reads the reasons
 # themselves, so they are not changed; only "MQTT is not connected" reads badly in a sentence.
 REFUSAL_WORDS = {"MQTT is not connected": "the plugin is not connected to its MQTT broker"}
@@ -1568,6 +1570,15 @@ class Plugin(indigo.PluginBase):
                 self.logger.debug(text)
             return False, NO_ZONE_NUMBER
         self._zone_number_said.discard(dev.id)
+        # float() takes "nan" and "inf", and the bounding below would make a real setting of
+        # 8 or 35 degrees out of either.
+        setpoint_c = float(setpoint_c)
+        if not math.isfinite(setpoint_c):
+            self._say_refusal(
+                "notanumber",
+                f"Cannot {action_str} setpoint for '{dev.name}' - '{setpoint_c}' is not a "
+                f"number", say=say_refusal)
+            return False, NOT_A_TEMPERATURE
         # The same words as the paced queue uses when it is held, so the two cannot drift.
         why = self._gateway_unusable()
         if why:
@@ -1602,7 +1613,7 @@ class Plugin(indigo.PluginBase):
                 f"found yet", say=say_refusal)
             return False, "the gateway has not been found yet"
 
-        setpoint_c = round(max(SETPOINT_MIN_C, min(float(setpoint_c), SETPOINT_MAX_C)), 2)
+        setpoint_c = round(max(SETPOINT_MIN_C, min(setpoint_c, SETPOINT_MAX_C)), 2)
         accepted   = self._queue_setpoint(zone_idx, setpoint_c, until)
         if not accepted:
             return False, "the command could not be queued for the gateway"
@@ -1677,10 +1688,12 @@ class Plugin(indigo.PluginBase):
             props = plugin_action.props or {}
             try:
                 setpoint_c = float(str(props.get("setpoint", "")).strip())
+                if not math.isfinite(setpoint_c):
+                    raise ValueError("not a finite number")
             except (ValueError, TypeError):
                 self.logger.error(f"Set Temporary Setpoint for '{dev.name}': the setpoint "
                                   f"'{props.get('setpoint', '')}' is not a number")
-                return refused("the setpoint is not a number")
+                return refused(NOT_A_TEMPERATURE)
             # An end time ("YYYY-MM-DD HH:MM") wins over a length (1.15.0). PROVEN LIVE
             # 29-09-2026: the controller accepts an end weeks or months ahead (14 Oct and
             # 1 June 2027 were both echoed back unchanged), which lets a seasonal hold run

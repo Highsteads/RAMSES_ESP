@@ -7,6 +7,10 @@ nav_order: 12
 
 The newest version is at the top.
 
+## 1.21.1 — 28 December 2026
+
+- **A temperature that is not a real number is refused.** A script or another plugin that sent `nan` or `inf` as a setting had it turned into 8 or 35 degrees and sent to the radiator. Now nothing is sent, the log says why, and a good setting already on its way is kept.
+
 ## 1.21.0 — 10 December 2026
 
 When the **Room temperatures have stopped arriving** alert is open, the plugin now finds out whether the Evohome controller still answers.
